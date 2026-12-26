@@ -1,0 +1,12 @@
+# PlatformIO: build output and downloaded libraries
+firmware/.pio/
+firmware/.vscode/
+
+# PC app: virtual environment, packaging output, recorded runs
+gui/.venv/
+gui/build/
+gui/dist/
+gui/logs/
+__pycache__/
+*.spec
+*.exe
