@@ -6,7 +6,7 @@ For operators and new team members. Wiring: [HARDWARE_BLUEPRINT.md](HARDWARE_BLU
 
 ### Option A: Standalone App (Recommended for Operators)
 
-Download `ThrusterBench.exe` from GitHub Releases, place it in its own folder, and double-click it. No Python installation is required. It automatically creates a `logs` folder next to itself.
+Download `ThrusterBench.exe` from [GitHub Releases](https://github.com/Moaz-Sakr/Penguins_ThrusterTestBench/releases/latest), place it in its own folder, and double-click it. No Python installation is required. It automatically creates a `logs` folder next to itself.
 
 ### Option B: Run from Source (For Developers)
 
