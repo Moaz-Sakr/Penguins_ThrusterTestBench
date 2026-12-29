@@ -9,7 +9,7 @@ namespace TestBench {
 
 // State machine of the test. Decides which pulse the ESC gets at any moment.
 //
-//   IDLE / COMPLETED --START--> ARMING --> RUNNING (stages RAMP_UP_1 .. RAMP_DOWN_2) --> COMPLETED
+//   IDLE / COMPLETED --START--> ARMING --> RUNNING (stages, see updateRunning) --> COMPLETED
 //   IDLE / COMPLETED --MANUAL-> MANUAL --EXIT--> IDLE
 //   any state --STOP or fault--> FAULT --RESET--> IDLE
 //
@@ -160,8 +160,40 @@ private:
         }
     }
 
-    // Every stage ends either when its ramp has arrived or when its time is over
+    // Every stage ends either when its ramp has arrived or when its time is over.
+    // Profile A: RAMP_UP_1 -> HOLD_1 (endurancePulseUs) -> RAMP_DOWN_1
+    // Profile B: RAMP_UP_1 -> HOLD_1 -> RAMP_DOWN_1 -> RECOVERY (recoveryPulseUs) -> RAMP_UP_2 -> HOLD_2 -> RAMP_DOWN_2
     void updateRunning(uint32_t nowMs, const RuntimeTestConfig& cfg) {
+        if (activeProfile_ == TestProfileId::PROFILE_A_ENDURANCE) {
+            switch (stage_) {
+                case TestStage::RAMP_UP_1:
+                    if (rampToward(cfg.endurancePulseUs, cfg.rampRateUsPerSec, nowMs)) {
+                        enterStage(TestStage::HOLD_1, nowMs);
+                    }
+                    break;
+
+                case TestStage::HOLD_1:
+                    esc_.writePulseUs(cfg.endurancePulseUs);
+                    if ((nowMs - stageStartMs_) >= cfg.enduranceDurationMs) {
+                        enterStage(TestStage::RAMP_DOWN_1, nowMs);
+                    }
+                    break;
+
+                case TestStage::RAMP_DOWN_1:
+                    if (rampToward(cfg.neutralPulseUs, cfg.rampRateUsPerSec, nowMs)) {
+                        holdNeutral(cfg);
+                        state_ = SystemState::COMPLETED;
+                        stage_ = TestStage::NONE;
+                        justCompleted_ = true;
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+            return;
+        }
+
         switch (stage_) {
             case TestStage::RAMP_UP_1:
                 if (rampToward(cfg.maxPulseUs, cfg.rampRateUsPerSec, nowMs)) {
@@ -177,13 +209,13 @@ private:
                 break;
 
             case TestStage::RAMP_DOWN_1:
-                if (rampToward(cfg.neutralPulseUs, cfg.rampRateUsPerSec, nowMs)) {
+                if (rampToward(cfg.recoveryPulseUs, cfg.rampRateUsPerSec, nowMs)) {
                     enterStage(TestStage::RECOVERY, nowMs);
                 }
                 break;
 
             case TestStage::RECOVERY:
-                esc_.writePulseUs(cfg.neutralPulseUs);
+                esc_.writePulseUs(cfg.recoveryPulseUs);
                 if ((nowMs - stageStartMs_) >= cfg.recoveryDurationMs) {
                     enterStage(TestStage::RAMP_UP_2, nowMs);
                 }

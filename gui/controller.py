@@ -15,6 +15,7 @@ from protocol import (
     ACTIVE_STATES,
     ERROR_TEXT,
     FAULT_SW_ESTOP,
+    FAULT_THERMISTORS,
     TEST_STATES,
     Ack,
     Error,
@@ -36,6 +37,11 @@ TARE_TIMEOUT_S = 3.0  # The load cell needs about 1 s
 STALE_AFTER_S = 1.0  # Without telemetry for this long the readings count as outdated
 CONFIG_RETRY_S = 2.0  # Pause between attempts to send the configuration
 SHUTDOWN_WAIT_MS = 2000  # Longest wait for the worker thread when disconnecting
+
+THERMAL_WARNING = (
+    "No temperature shutdown: a thermistor is not installed or switched off in the firmware. "
+    "Overheating will not stop the test, so keep runs short and check the ESC temperature between runs."
+)
 
 
 class Link(Enum):
@@ -107,6 +113,7 @@ class BenchController(QObject):
         self.config = TestConfig()  # Last configuration the operator applied
         self.config_synced = False  # The controller acknowledged self.config
         self.tared = False  # Since the controller booted
+        self._thermal_warning_shown = False  # Once per connection
         self.profile = Profile.A
         self.identity = Identity()
         self.logger = RunLogger()
@@ -191,6 +198,7 @@ class BenchController(QObject):
         self.telemetry_stale = False
         self.last_reading = None
         self.config_synced = False
+        self._thermal_warning_shown = False
         self.tared = False
         self._pending.clear()
         self._sim_port = None
@@ -245,6 +253,20 @@ class BenchController(QObject):
     @property
     def needs_tare(self) -> bool:
         return self.online and self.config.thrust_mode is ThrustMode.HX711 and not self.tared
+
+    @property
+    def thermal_unavailable(self) -> bool:
+        """A thermistor is switched off in the firmware, so its shutdown limit does nothing.
+
+        A broken thermistor is a different case: the firmware reports it as a fault.
+        """
+        return (
+            self.online
+            and self.telemetry is not None
+            and not self.telemetry_stale
+            and not self.fault_mask & FAULT_THERMISTORS
+            and (self.telemetry.mosfet_c is None or self.telemetry.heatsink_c is None)
+        )
 
     @property
     def step_name(self) -> str:
@@ -439,6 +461,10 @@ class BenchController(QObject):
             if sample.state not in TEST_STATES:
                 self._finish_run(self._result_of(sample))
 
+        if self.config_synced and self.thermal_unavailable and not self._thermal_warning_shown:
+            self._thermal_warning_shown = True
+            self.notice.emit(Level.WARNING, THERMAL_WARNING)
+
         self.telemetry_received.emit(sample)
         if (
             previous is None
@@ -521,6 +547,7 @@ class BenchController(QObject):
             "notes": self.identity.notes,
             "source": self._port_name,
             "tared": self.tared,
+            "temperature_shutdown": "off, sensor missing" if self.thermal_unavailable else "on",
         }
         self._run_start_ms = None
         self.last_reading = None

@@ -1,9 +1,10 @@
-# Thruster Test Bench — Serial Communication Protocol (v1.1)
+# Thruster Test Bench — Serial Communication Protocol (v1.2)
 
 ## 1. Transport Layer
 - **Baud Rate:** `115200 bps` (8N1, no flow control)
 - **Framing:** ASCII text lines terminated by `\n` (`\r` ignored)
-- **Max Line Length:** `95` characters before `\n` (RX), `128 bytes` (TX). A longer line is answered with `ERR,RX,LINE_TOO_LONG` and ignored up to its `\n`.
+- **Version:** the app connects only when `PING` returns `v1.2`. App and firmware of different versions do not work together.
+- **Max Line Length:** `111` characters before `\n` (RX), `128 bytes` (TX). A longer line is answered with `ERR,RX,LINE_TOO_LONG` and ignored up to its `\n`.
 - **Telemetry Rate:** `10 Hz` (`100 ms` period)
 - **Heartbeat Watchdog:** PC must send `HB` at least every `500 ms`. Firmware trips `FAULT_COMM_TIMEOUT` if no valid frame arrives within `1500 ms` while armed/running.
 - **Hardware Watchdog:** if the firmware hangs, the MCU resets after about `2 s`. It then sends `EVT,BOOT,READY` and stays in `IDLE`; a test is never resumed.
@@ -15,19 +16,32 @@
 
 | Command | Format | Description |
 | :--- | :--- | :--- |
-| **Ping** | `PING` | Handshake check. Returns `ACK,PING,v1.1`. |
+| **Ping** | `PING` | Handshake check. Returns `ACK,PING,v1.2`. |
 | **Heartbeat** | `HB` | Resets communication watchdog timer (no ACK to keep bus clean). |
-| **Configure** | `CFG,<minUs>,<neuUs>,<maxUs>,<rampUsPerSec>,<hold1Ms>,<recovMs>,<hold2Ms>,<maxMosfetC>,<maxHeatsinkC>,<maxCurrentA>,<thrustMode>` | Updates runtime test & safety parameters (not while `ARMING`, `RUNNING` or `MANUAL`). The ESC output moves to the new neutral at once. `thrustMode`: `0=NONE`, `1=HX711`, `2=DIGITAL_SCALE` (default, the reading is typed in the PC app). |
-| **Start Profile** | `START,<profileId>` | Runs pre-test sensor checks, arms ESC, and executes profile (`0=PROFILE_A_ENDURANCE`, `1=PROFILE_B_REPEATABILITY`). |
+| **Configure** | `CFG,<minUs>,<neuUs>,<maxUs>,<rampUsPerSec>,<hold1Ms>,<recovMs>,<hold2Ms>,<maxMosfetC>,<maxHeatsinkC>,<maxCurrentA>,<thrustMode>,<endurUs>,<endurMs>,<recovUs>` | Exactly 14 fields. Updates runtime test & safety parameters (not while `ARMING`, `RUNNING` or `MANUAL`). The ESC output moves to the new neutral at once. `thrustMode`: `0=NONE`, `1=HX711`, `2=DIGITAL_SCALE` (default, the reading is typed in the PC app). |
+| **Start Profile** | `START,<profileId>` | Runs pre-test sensor checks, arms ESC, and executes profile (`0` = Profile A, `1` = Profile B, see below). |
 | **Manual PWM** | `MANUAL,<pulseUs>` | Runs pre-test sensor checks when entered from `IDLE`/`COMPLETED`, then ramps to `pulseUs` at the configured ramp rate. A value outside `minUs..maxUs` is rejected, not clamped. Does not run the ESC arming sequence. |
 | **Exit Manual** | `EXIT` | Leaves `MANUAL`: ESC goes to the configured neutral at once, state returns to `IDLE`. |
 | **Tare Sensors** | `TARE` | Zeroes the current sensor and, in `HX711` mode, the load cell. Not while `ARMING`, `RUNNING` or `MANUAL`. Keep the load still: the reply comes when the tare ends, after about `1 s`. |
 | **Emergency Stop** | `STOP` | Immediate software E-STOP: drives ESC to the configured neutral and latches `FAULT_SW_ESTOP`. Send it as `\nSTOP\n`, so that a half-received line before it cannot hide it. |
 | **Reset Fault** | `RESET` | Clears latched faults and returns to `IDLE` **only** if all safety conditions are currently healthy. |
 
+### Profiles
+
+| Profile | Stages after arming | Uses |
+| :--- | :--- | :--- |
+| `0` Profile A, continuous endurance | `1` ramp to `endurUs`, `2` hold, `3` ramp to neutral | `endurUs`, `endurMs` |
+| `1` Profile B, cyclic load | `1` ramp to `maxUs`, `2` hold, `3` ramp to `recovUs`, `4` recovery, `5` ramp to `maxUs`, `6` hold, `7` ramp to neutral | `maxUs`, `hold1Ms`, `recovUs`, `recovMs`, `hold2Ms` |
+
 ### CFG limits
 
-`minUs < neuUs < maxUs` is required, and the firmware enforces these ceilings (`Config::HardLimits`):
+The PWM values must be in order, otherwise the reply is `INVALID_RANGE`:
+
+- `minUs < neuUs < maxUs`
+- `neuUs < endurUs <= maxUs`
+- `neuUs <= recovUs < maxUs` (`recovUs = neuUs` stops the motor during the recovery)
+
+The firmware also enforces these ceilings (`Config::HardLimits`):
 
 | Field | Allowed |
 | :--- | :--- |
@@ -39,7 +53,7 @@
 
 ### Neutral and arming
 
-`neuUs` must match the ESC mode, because STOP, faults, timeouts and recovery all output it: the center (about `1500`) for a **bidirectional** ESC, a zero-throttle value (about `1000` to `1050`) for a **forward-only** one. On a forward-only ESC `1500` is about half throttle.
+`neuUs` must match the ESC mode, because STOP, faults and timeouts all output it: the center (about `1500`) for a **bidirectional** ESC, a zero-throttle value (about `1000` to `1050`) for a **forward-only** one. On a forward-only ESC `1500` is about half throttle.
 
 Arming after `START`: `neuUs` for `5 s`, `544 us` (zero throttle) for `0.5 s`, `neuUs` for `1 s`, then the ramp.
 
@@ -51,7 +65,7 @@ Arming after `START`: `neuUs` for `5 s`, `544 us` (zero throttle) for `0.5 s`, `
 ```text
 TEL,<timestampMs>,<stateId>,<stageId>,<pwmUs>,<voltageV>,<currentA>,<mosfetTempC>,<heatsinkTempC>,<thrustG>,<faultMask>
 ```
-A reading that is disabled, disconnected or out of range is sent as `-999.0`. `thrustG` is always `-999.0` while the firmware is built with `ENABLE_HX711_THRUST_SENSOR = false`, which is the default. `faultMask` is decimal here.
+A reading that is disabled, disconnected or not plausible is sent as `-999.0`. `voltageV` is the exception: a voltage outside the allowed range is sent as measured, together with the `VOLTAGE_RANGE` bit. Both temperatures are `-999.0` while the thermistors are switched off in the firmware, which is the default. `thrustG` is always `-999.0` while the firmware is built with `ENABLE_HX711_THRUST_SENSOR = false`, which is the default. `faultMask` is decimal here.
 
 | `stateId` | State | | `stageId` | Stage |
 | :--- | :--- | :--- | :--- | :--- |
@@ -73,10 +87,10 @@ ERR,<command>,<reason>
 | Reason | Sent for | Meaning |
 | :--- | :--- | :--- |
 | `INVALID_ARG` | `START`, `MANUAL`, `CFG` | A field is missing or is not a valid number. |
-| `INVALID_ARG_COUNT` | `CFG` | Not exactly 11 fields. |
+| `INVALID_ARG_COUNT` | `CFG` | Not exactly 14 fields. |
 | `INVALID_PROFILE` | `START` | Unknown profile ID. |
 | `INVALID_THRUST_MODE` | `CFG` | Unknown thrust mode. |
-| `INVALID_RANGE` | `CFG` | `minUs < neuUs < maxUs` is not met, or the ramp rate is `0`. |
+| `INVALID_RANGE` | `CFG` | The PWM values are not in order (see CFG limits), or the ramp rate is `0`. |
 | `OUT_OF_LIMITS` | `CFG` | A value exceeds the firmware ceilings. |
 | `OUT_OF_RANGE` | `MANUAL` | Pulse outside the configured `minUs..maxUs`. |
 | `PRECHECK_FAILED` | `START`, `MANUAL` | A required sensor is not valid or a fault is latched. Followed by `EVT,FAULT` with the blocking bits. |
@@ -115,4 +129,4 @@ ERR,<command>,<reason>
 | 10 | `0x0400` | `SENSOR_HEATSINK_NTC` |
 | 11 | `0x0800` | `SENSOR_THRUST` |
 
-The defaults require every sensor except the load cell, so a fault can already be latched right after boot (for example `VOLTAGE_RANGE` while the battery is off). Send `CFG`, then `RESET`.
+The defaults require the voltage and the current sensor, so a fault can already be latched right after boot (for example `VOLTAGE_RANGE` while the battery is off). Send `CFG`, then `RESET`.

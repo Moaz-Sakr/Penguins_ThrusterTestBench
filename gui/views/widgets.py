@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 import theme
-from protocol import ARMING_TIME_S, Stage, SystemState, TestConfig
+from protocol import ARMING_TIME_S, Profile, Stage, SystemState, TestConfig
 
 NO_VALUE = "--"
 
@@ -239,22 +239,25 @@ class ToggleSwitch(QAbstractButton):
 
 
 class StageProgress(QWidget):
-    """One segment per step: arming plus the seven profile stages."""
+    """One segment per step: arming plus the active profile stages."""
 
-    STEPS = ("ARMING", *(stage.name for stage in Stage if stage is not Stage.NONE))
+    STEPS_A = ("ARMING", "RAMP_UP_1", "HOLD_1", "RAMP_DOWN_1")
+    STEPS_B = ("ARMING", *(stage.name for stage in Stage if stage is not Stage.NONE))
 
     def __init__(self) -> None:
         super().__init__()
         self.setMinimumHeight(46)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._durations = [0.0] * len(self.STEPS)
-        self._current = -1  # -1 = not started, len(STEPS) = completed
+        self._steps = self.STEPS_B
+        self._durations = [0.0] * len(self._steps)
+        self._current = -1  # -1 = not started, len(self._steps) = completed
         self._fraction = 0.0
         self._failed = False
-        self.set_config(TestConfig())
+        self.set_config(TestConfig(), Profile.A)
 
-    def set_config(self, config: TestConfig) -> None:
-        self._durations = [ARMING_TIME_S, *config.stage_durations_s().values()]
+    def set_config(self, config: TestConfig, profile: Profile = Profile.B) -> None:
+        self._steps = self.STEPS_A if profile is Profile.A else self.STEPS_B
+        self._durations = [ARMING_TIME_S, *config.stage_durations_s(profile).values()]
         self.update()
 
     def reset(self) -> None:
@@ -264,9 +267,9 @@ class StageProgress(QWidget):
     def show_step(self, state: SystemState, stage: Stage, elapsed_in_step_s: float) -> None:
         """Marks the active step and how much of its planned time has passed."""
         if state is SystemState.COMPLETED:
-            self._current, self._fraction = len(self.STEPS), 0.0
+            self._current, self._fraction = len(self._steps), 0.0
         else:
-            self._current = 0 if state is SystemState.ARMING else int(stage)
+            self._current = 0 if state is SystemState.ARMING else min(int(stage), len(self._steps) - 1)
             duration = self._durations[self._current]
             self._fraction = min(1.0, elapsed_in_step_s / duration) if duration > 0 else 1.0
         self._failed = False
@@ -274,7 +277,7 @@ class StageProgress(QWidget):
 
     def mark_failed(self) -> None:
         """Shows the active step in red after a fault or an abort."""
-        self._failed = 0 <= self._current < len(self.STEPS)
+        self._failed = 0 <= self._current < len(self._steps)
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -284,10 +287,10 @@ class StageProgress(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         gap = 6
-        width = (self.width() - gap * (len(self.STEPS) - 1)) / len(self.STEPS)
+        width = (self.width() - gap * (len(self._steps) - 1)) / len(self._steps)
         active_color = theme.DANGER_TEXT if self._failed else theme.SERIES_A
 
-        for index, name in enumerate(self.STEPS):
+        for index, name in enumerate(self._steps):
             left = index * (width + gap)
             bar = QRectF(left, 2, width, 6)
             painter.setPen(Qt.PenStyle.NoPen)

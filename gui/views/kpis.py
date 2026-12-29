@@ -37,7 +37,9 @@ class KpiRow(QWidget):
         self._pwm.set_value(str(sample.pwm_us) if sample else NO_VALUE)
         self._pwm.set_context(f"Neutral {config.neutral_us}")
 
-        self._voltage.set_value(fixed(read("voltage_v"), 2))
+        voltage = read("voltage_v")
+        outside = voltage is not None and not VOLTAGE_RANGE_V[0] <= voltage <= VOLTAGE_RANGE_V[1]
+        self._voltage.set_value(fixed(voltage, 2), "danger" if outside else "")
         self._voltage.set_context("Allowed {:.1f} to {:.1f} V".format(*VOLTAGE_RANGE_V))
 
         current = read("current_a")
@@ -49,8 +51,10 @@ class KpiRow(QWidget):
             (self._mosfet, "mosfet_c", config.max_mosfet_c),
             (self._heatsink, "heatsink_c", config.max_heatsink_c),
         ):
-            card.set_value(fixed(read(name), 1), limit_tone(read(name), limit))
-            card.set_context(f"Limit {limit:.1f} \u00b0C")
+            value = read(name)
+            card.set_value(fixed(value, 1), limit_tone(value, limit))
+            missing = sample is not None and value is None
+            card.set_context("No sensor" if missing else f"Limit {limit:.1f} \u00b0C")
 
         uses_scale = config.thrust_mode is ThrustMode.DIGITAL_SCALE
         self.scale.setVisible(uses_scale)

@@ -209,14 +209,16 @@ class ComparisonRow:
 
 @dataclass(frozen=True)
 class Comparison:
-    """Hold 1 against Hold 2."""
+    """Hold 1 against Hold 2. Without a second hold (Profile A) only the Hold 1 column is filled."""
 
     hold1: HoldStats
-    hold2: HoldStats
+    hold2: HoldStats | None
 
     @property
     def thrust_drop_pct(self) -> float:
         """Average thrust lost from Hold 1 to Hold 2."""
+        if self.hold2 is None:
+            return float("nan")
         return drop_pct(self.hold1.avg_thrust_g, self.hold2.avg_thrust_g)
 
     def rows(self) -> list[ComparisonRow]:
@@ -235,9 +237,12 @@ class Comparison:
         rows = []
         for metric, name, unit, decimals in layout:
             first = getattr(self.hold1, name)
-            second = getattr(self.hold2, name)
+            second = getattr(self.hold2, name) if self.hold2 else float("nan")
             if name == "thrust_drop_pct" and np.isnan(first) and np.isnan(second):
                 continue  # Needs a load cell, or two scale readings in one hold
+            if self.hold2 is None:
+                rows.append(ComparisonRow(metric, _format(first, unit, decimals), "", ""))
+                continue
             rows.append(
                 ComparisonRow(
                     metric,
@@ -261,12 +266,9 @@ def _format(value: float, unit: str, decimals: int, signed: bool = False) -> str
 
 
 def compare_holds(run: Run) -> Comparison | None:
-    """None unless the run contains both holds."""
+    """None if the run has no hold at all."""
     hold1 = hold_stats(run, Stage.HOLD_1)
-    hold2 = hold_stats(run, Stage.HOLD_2)
-    if hold1 is None or hold2 is None:
-        return None
-    return Comparison(hold1, hold2)
+    return Comparison(hold1, hold_stats(run, Stage.HOLD_2)) if hold1 else None
 
 
 # ---------------------------------------------------------------- Readings entered after the run
@@ -317,6 +319,7 @@ def _summary(run: Run) -> str:
         f"Thrust by  {'load cell' if run.has_load_cell else 'manual scale readings'}",
         f"Source     {meta.get('source', 'unknown')}",
         f"Result     {meta.get('result', 'unknown')}",
+        f"Temp. stop {meta.get('temperature_shutdown', 'unknown')}",
         f"Duration   {run.duration_s:.1f} s",
         f"Peaks      {_format(_max(run.columns['mosfet_c']), 'C', 1)} MOSFET, "
         f"{_format(_max(run.columns['heatsink_c']), 'C', 1)} heatsink, "
@@ -326,9 +329,10 @@ def _summary(run: Run) -> str:
     ]
     comparison = compare_holds(run)
     if comparison is None:
-        lines.append("Hold comparison not available: the run does not contain both holds.")
+        lines.append("No hold to evaluate: the run ended before full power was reached.")
     else:
-        lines.append(f"{'Metric':<34}{'Hold 1':>12}{'Hold 2':>12}{'Change':>12}")
+        heads = ("Hold 1", "Hold 2", "Change") if comparison.hold2 else ("Hold", "", "")
+        lines.append(f"{'Metric':<34}{heads[0]:>12}{heads[1]:>12}{heads[2]:>12}".rstrip())
         lines += [
             f"{row.metric:<34}{row.hold1:>12}{row.hold2:>12}{row.change:>12}".rstrip()
             for row in comparison.rows()

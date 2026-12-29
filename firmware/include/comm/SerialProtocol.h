@@ -82,7 +82,8 @@ public:
         stream_.print(',');
         stream_.print(snap.pwmUs);
         stream_.print(',');
-        printReading(snap.voltage, 2);
+        // An unexpected battery voltage is sent as measured: "13.4 V" explains the fault, "no reading" does not
+        printReading(snap.voltage, 2, true);
         stream_.print(',');
         printReading(snap.current, 2);
         stream_.print(',');
@@ -134,10 +135,10 @@ public:
     }
 
 private:
-    static constexpr size_t RX_BUFFER_SIZE = 96;  // 95 characters and the terminating zero
+    static constexpr size_t RX_BUFFER_SIZE = 112;  // The longest CFG has 96 characters
 
-    void printReading(const SensorReading& r, uint8_t decimals) {
-        if (r.isValid()) {
+    void printReading(const SensorReading& r, uint8_t decimals, bool showOutOfRange = false) {
+        if (r.isValid() || (showOutOfRange && r.status == SensorStatus::OUT_OF_RANGE)) {
             stream_.print(r.value, decimals);
         } else {
             stream_.print(INVALID_READING, 1);
@@ -237,7 +238,7 @@ private:
 
     // CFG is accepted completely or not at all: one bad field rejects the whole command
     void parseCfg(char* args, ICommandHandler& handler) {
-        constexpr uint8_t FIELD_COUNT = 11;
+        constexpr uint8_t FIELD_COUNT = 14;
         const char* fields[FIELD_COUNT];
         for (uint8_t i = 0; i < FIELD_COUNT; ++i) {
             fields[i] = nextField(args);
@@ -260,7 +261,10 @@ private:
             parseFloat(fields[7], cfg.maxMosfetTempC) &&
             parseFloat(fields[8], cfg.maxHeatsinkTempC) &&
             parseFloat(fields[9], cfg.maxCurrentA) &&
-            parseUint16(fields[10], mode);
+            parseUint16(fields[10], mode) &&
+            parseUint16(fields[11], cfg.endurancePulseUs) &&
+            parseUint32(fields[12], cfg.enduranceDurationMs) &&
+            parseUint16(fields[13], cfg.recoveryPulseUs);
         if (!parsed) {
             sendError(F("CFG"), F("INVALID_ARG"));
             return;
@@ -272,9 +276,7 @@ private:
         }
         cfg.thrustMode = static_cast<ThrustMode>(mode);
 
-        if (cfg.minPulseUs >= cfg.neutralPulseUs ||
-            cfg.neutralPulseUs >= cfg.maxPulseUs ||
-            cfg.rampRateUsPerSec == 0) {
+        if (!Config::hasValidPwmOrder(cfg) || cfg.rampRateUsPerSec == 0) {
             sendError(F("CFG"), F("INVALID_RANGE"));
             return;
         }

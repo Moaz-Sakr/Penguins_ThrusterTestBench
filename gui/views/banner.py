@@ -25,7 +25,7 @@ class AttentionBanner(Card):
         self._shown: tuple | None = None
 
         self._icon = QLabel()
-        self._title = label("", "cardTitle")
+        self._title = label("", "cardTitle", wrap=True)
         self._text = label("", wrap=True)
         self._dismiss = button("Dismiss", "ghost")
         self._dismiss.clicked.connect(self._on_dismiss)
@@ -89,6 +89,8 @@ class AttentionBanner(Card):
         controller = self._controller
         if controller.fault_mask:
             reasons = "\n".join(f"{fault.text}  ({fault.name})" for fault in decode_faults(controller.fault_mask))
+            if any(fault.name.startswith("SENSOR_") for fault in decode_faults(controller.fault_mask)):
+                reasons += "\nSensor not installed? Switch it off in TestBenchConfig.h and flash the firmware."
             title = "Fault latched, output at neutral"
             if self._blocked and self._blocked[0] == "RESET":
                 title = "RESET refused, the cause is still present"
@@ -100,12 +102,17 @@ class AttentionBanner(Card):
             reasons = "\n".join(f"{fault.text}  ({fault.name})" for fault in decode_faults(mask))
             return "warn", f"{command} blocked by the pre-test check", reasons, True
         if self._notice and self._notice[0] is Level.DANGER:
-            return "danger", self._notice[1], "", True
+            return "danger", *self._notice_texts(), True
         if warning := self._limit_warning(controller.telemetry):
             return "warn", "Close to a shutdown limit", warning, False
         if self._notice:
-            return "warn", self._notice[1], "", True
+            return "warn", *self._notice_texts(), True
         return None
+
+    def _notice_texts(self) -> tuple[str, str]:
+        """First sentence of the notice as the title, the rest below it."""
+        title, separator, text = self._notice[1].partition(". ")
+        return title + separator.strip(), text
 
     def _limit_warning(self, sample: Telemetry | None) -> str:
         """Names the limits only, without live values, so the text does not change every sample."""

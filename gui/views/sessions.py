@@ -198,7 +198,8 @@ class SessionsView(QWidget):
         return card
 
     def _build_compare_card(self) -> Card:
-        card = Card("Hold 1 vs Hold 2")
+        card = Card(" ")
+        self._compare_title = card.findChild(QLabel)
         self._headline = QLabel()
         self._headline.setProperty("role", "value")
         card.title_row.addWidget(self._headline)
@@ -316,15 +317,21 @@ class SessionsView(QWidget):
         comparison = compare_holds(run) if run else None
         self._table.setVisible(comparison is not None)
         self._no_comparison.setVisible(comparison is None)
+        single = comparison is not None and comparison.hold2 is None
+        self._compare_title.setText("Hold results" if single else "Hold 1 vs Hold 2")
         if comparison is None:
             self._headline.setText("")
-            self._no_comparison.setText(
-                "This run does not contain both holds." if run else "Shown for any run that contains both holds."
-            )
+            self._no_comparison.setText("This run ended before full power was reached." if run else "Select a run.")
             return
 
+        self._table.setHorizontalHeaderLabels(("Metric", "Hold" if single else "Hold 1", "Hold 2", "Change"))
+        for column in (2, 3):
+            self._table.setColumnHidden(column, single)
         drop = comparison.thrust_drop_pct
-        if np.isnan(drop):
+        if single:
+            value = comparison.hold1.efficiency_g_per_w
+            self._headline.setText("Enter the scale reading for g/W" if np.isnan(value) else f"{value:.2f} g/W")
+        elif np.isnan(drop):
             self._headline.setText("Enter both readings for the thrust drop" if not run.has_load_cell else "Thrust not measured")
         else:
             self._headline.setText(f"Avg thrust {abs(drop):.1f} % {'lower' if drop >= 0 else 'higher'} in Hold 2")
@@ -355,7 +362,8 @@ class SessionsView(QWidget):
             entry.setEnabled(editable and has_hold)
             theme.restyle(entry, invalid=False)
             if run is not None and not has_hold:
-                text = "Hold not reached"
+                single_hold = stage is Stage.HOLD_2 and "endurance_ms" in run.metadata and run.metadata.get("profile", "").startswith("A")
+                text = "Not in Profile A" if single_hold else "Hold not reached"
             elif entered is not None:
                 text = "Entered after the run"
             elif recorded.size:

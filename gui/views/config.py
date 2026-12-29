@@ -17,9 +17,10 @@ from protocol import (
     PWM_MIN_US,
     RAMP_MAX_US_PER_S,
     THRUST_MODE_LABELS,
+    Profile,
     TestConfig,
 )
-from views.plots import TimePlot
+from views.plots import TimePlot, legend_entry
 from views.widgets import Card, StatusPill, button, clock, label, scrollable, set_available
 
 
@@ -40,11 +41,14 @@ PWM_FIELDS = (
     FieldSpec("neutral_us", "Neutral", "\u00b5s", "1500 for this bidirectional ESC"),
     FieldSpec("max_us", "Maximum", "\u00b5s", f"{PWM_MIN_US} to {PWM_MAX_US}, above neutral"),
     FieldSpec("ramp_us_per_s", "Ramp rate", "\u00b5s/s", f"1 to {RAMP_MAX_US_PER_S}"),
+    FieldSpec("endurance_us", "Profile A hold", "\u00b5s", "Above neutral, up to maximum"),
+    FieldSpec("recovery_us", "Profile B recovery", "\u00b5s", "Neutral stops the motor"),
 )
 TIME_FIELDS = (
-    FieldSpec("hold1_ms", "Hold 1", "s", "First full-power stage", 1, 1000),
-    FieldSpec("recovery_ms", "Recovery", "s", "At neutral between the holds", 1, 1000),
-    FieldSpec("hold2_ms", "Hold 2", "s", "Second full-power stage", 1, 1000),
+    FieldSpec("endurance_ms", "Profile A hold", "s", "One long hold", 1, 1000),
+    FieldSpec("hold1_ms", "Profile B hold 1", "s", "First full-power stage", 1, 1000),
+    FieldSpec("recovery_ms", "Profile B recovery", "s", "Between the holds", 1, 1000),
+    FieldSpec("hold2_ms", "Profile B hold 2", "s", "Second full-power stage", 1, 1000),
 )
 LIMIT_FIELDS = (
     FieldSpec("max_mosfet_c", "MOSFET temperature", "\u00b0C", f"Up to {MOSFET_MAX_C:.0f}", 1),
@@ -116,7 +120,6 @@ class ConfigView(QWidget):
 
         self._sync = StatusPill()
         self._command = label("", "mono")
-        self._command.setMinimumWidth(0)
         self._apply = button("APPLY (CFG)", "primary")
         self._apply.clicked.connect(self._on_apply)
         self._revert = button("Revert")
@@ -126,12 +129,13 @@ class ConfigView(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(10)
         actions.addWidget(self._sync)
-        actions.addWidget(self._command, 1)
+        actions.addStretch()
         actions.addWidget(defaults)
         actions.addWidget(self._revert)
         actions.addWidget(self._apply)
         action_card = Card(margin=14)
         action_card.body.addLayout(actions)
+        action_card.body.addWidget(self._command)
 
         grid = QGridLayout()
         grid.setSpacing(12)
@@ -212,11 +216,16 @@ class ConfigView(QWidget):
 
     def _preview_card(self) -> Card:
         card = Card("Planned PWM", "")
+        card.title_row.addWidget(legend_entry("Profile A", theme.SERIES_A))
+        card.title_row.addSpacing(8)
+        card.title_row.addWidget(legend_entry("Profile B", theme.SERIES_B))
+        card.title_row.addSpacing(16)
         self._total = label("", "value")
         card.title_row.addWidget(self._total)
         self._preview = TimePlot()
         self._preview.setFixedHeight(170)
-        self._curve = self._preview.add_curve(theme.SERIES_A)
+        self._curve_a = self._preview.add_curve(theme.SERIES_A)
+        self._curve_b = self._preview.add_curve(theme.SERIES_B)
         card.body.addWidget(self._preview)
         return card
 
@@ -283,17 +292,24 @@ class ConfigView(QWidget):
                 self._sync.set("Sent on connect" if not controller.online else "Not confirmed", "")
                 if not controller.online:
                     blocker = "Connect first, the values are then sent automatically"
-        self._command.setText(self._form.to_command() if self._form else "")
+        self._command.setText(self._form.to_command() if self._form else " ")  # Blank keeps the height
         self._revert.setEnabled(edited)
         set_available(self._apply, blocker, "Sends CFG and waits for ACK,CFG")
 
     def _draw_preview(self, config: TestConfig) -> None:
-        high, low = config.max_us, config.neutral_us
-        levels = (high, high, low, low, high, high, low)
-        durations = list(config.stage_durations_s().values())
-        times = np.concatenate(([0.0], np.cumsum(durations)))
-        self._curve.setData(times, np.array((low, *levels), dtype=float))
-        margin = max(20.0, (high - low) * 0.12)
-        self._preview.set_left_range(low - margin, high + margin)
-        self._preview.setXRange(0, float(times[-1]) or 1.0, padding=0.01)
-        self._total.setText(f"{clock(config.total_time_s())} incl. arming")
+        low, high = config.neutral_us, config.max_us
+        end_us, rec_us = config.endurance_us, config.recovery_us
+        dur_a = list(config.stage_durations_s(Profile.A).values())
+        dur_b = list(config.stage_durations_s(Profile.B).values())
+        times_a = np.concatenate(([0.0], np.cumsum(dur_a)))
+        times_b = np.concatenate(([0.0], np.cumsum(dur_b)))
+        self._curve_a.setData(times_a, np.array((low, end_us, end_us, low), dtype=float))
+        self._curve_b.setData(times_b, np.array((low, high, high, rec_us, rec_us, high, high, low), dtype=float))
+        peak = max(high, end_us)
+        margin = max(20.0, (peak - low) * 0.12)
+        self._preview.set_left_range(low - margin, peak + margin)
+        end_x = max(float(times_a[-1]), float(times_b[-1])) or 1.0
+        self._preview.setXRange(0, end_x, padding=0.01)
+        self._total.setText(
+            f"A {clock(config.total_time_s(Profile.A))}  B {clock(config.total_time_s(Profile.B))}  incl. arming"
+        )

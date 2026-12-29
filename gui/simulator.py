@@ -130,6 +130,7 @@ class SimulatedFirmware:
         """State after power-up or reset: default configuration, no faults, not tared."""
         self.now = 0
         self.cfg = TestConfig()
+        self.active_profile = Profile.B
         self.state = SystemState.IDLE
         self.stage = Stage.NONE
         self.pwm = float(self.cfg.neutral_us)
@@ -210,7 +211,7 @@ class SimulatedFirmware:
             elif profile not in (Profile.A, Profile.B):
                 self._send("ERR,START,INVALID_PROFILE")
             else:
-                self._on_start()
+                self._on_start(Profile(profile))
         elif command == "MANUAL":
             pulse = _uint(args[0], 65535) if len(args) == 1 else None
             if pulse is None:
@@ -230,21 +231,27 @@ class SimulatedFirmware:
         self._send(f"ACK,PING,{PROTOCOL_VERSION}")
 
     def _on_cfg(self, args: list[str]) -> None:
-        if len(args) != 11:
+        if len(args) != 14:
             self._send("ERR,CFG,INVALID_ARG_COUNT")
             return
         values = [_uint(arg, 65535) for arg in args[:4]]
         values += [_uint(arg, 2**32 - 1) for arg in args[4:7]]
         values += [_float(arg) for arg in args[7:10]]
         mode = _uint(args[10], 65535)
-        if None in values or mode is None:
+        extra = [_uint(args[11], 65535), _uint(args[12], 2**32 - 1), _uint(args[13], 65535)]
+        if None in values or mode is None or None in extra:
             self._send("ERR,CFG,INVALID_ARG")
             return
         if mode > ThrustMode.DIGITAL_SCALE:
             self._send("ERR,CFG,INVALID_THRUST_MODE")
             return
-        cfg = TestConfig(*values, ThrustMode(mode))
-        if not cfg.min_us < cfg.neutral_us < cfg.max_us or cfg.ramp_us_per_s == 0:
+        cfg = TestConfig(*values, ThrustMode(mode), *extra)
+        in_order = (
+            cfg.min_us < cfg.neutral_us < cfg.max_us
+            and cfg.neutral_us < cfg.endurance_us <= cfg.max_us
+            and cfg.neutral_us <= cfg.recovery_us < cfg.max_us
+        )
+        if not in_order or cfg.ramp_us_per_s == 0:
             self._send("ERR,CFG,INVALID_RANGE")
             return
         if cfg.errors():
@@ -258,7 +265,7 @@ class SimulatedFirmware:
         self._hold_neutral()
         self._send("ACK,CFG")
 
-    def _on_start(self) -> None:
+    def _on_start(self, profile: Profile) -> None:
         self._on_heartbeat()
         if self.tare_pending:
             self._send("ERR,START,BUSY")
@@ -266,6 +273,7 @@ class SimulatedFirmware:
             if self.state not in (SystemState.IDLE, SystemState.COMPLETED):
                 self._send("ERR,START,INVALID_STATE")
                 return
+            self.active_profile = profile
             self.state = SystemState.ARMING
             self.stage = Stage.NONE
             self.arm_step = 0
@@ -467,6 +475,23 @@ class SimulatedFirmware:
 
     def _update_running(self) -> None:
         cfg = self.cfg
+        if self.active_profile is Profile.A:
+            if self.stage is Stage.HOLD_1:
+                done = self.now - self.stage_start >= cfg.endurance_ms
+            else:
+                target = cfg.endurance_us if self.stage is Stage.RAMP_UP_1 else cfg.neutral_us
+                done = self._ramp_toward(target)
+            if not done:
+                return
+            if self.stage is Stage.RAMP_DOWN_1:
+                self.state = SystemState.COMPLETED
+                self.stage = Stage.NONE
+                self._hold_neutral()
+                self._send("EVT,COMPLETE,DONE")
+            else:
+                self._enter_stage(Stage(self.stage + 1))
+            return
+
         holds = {
             Stage.HOLD_1: cfg.hold1_ms,
             Stage.RECOVERY: cfg.recovery_ms,
@@ -475,8 +500,13 @@ class SimulatedFirmware:
         if self.stage in holds:
             done = self.now - self.stage_start >= holds[self.stage]
         else:
-            rising = self.stage in (Stage.RAMP_UP_1, Stage.RAMP_UP_2)
-            done = self._ramp_toward(cfg.max_us if rising else cfg.neutral_us)
+            targets = {
+                Stage.RAMP_UP_1: cfg.max_us,
+                Stage.RAMP_DOWN_1: cfg.recovery_us,
+                Stage.RAMP_UP_2: cfg.max_us,
+                Stage.RAMP_DOWN_2: cfg.neutral_us,
+            }
+            done = self._ramp_toward(targets[self.stage])
         if not done:
             return
         if self.stage is Stage.RAMP_DOWN_2:
@@ -499,7 +529,7 @@ class SimulatedFirmware:
 
     # ---------------------------------------------------------------- Telemetry
     def _send_telemetry(self) -> None:
-        voltage = f"{self.filtered['v']:.2f}" if self._voltage_ok else f"{INVALID_READING:.1f}"
+        voltage = f"{max(0.0, self.filtered['v']):.2f}"  # Sent as measured, also outside the allowed range
         mosfet = f"{self.filtered['m']:.1f}" if self._mosfet_ok else f"{INVALID_READING:.1f}"
         thrust = f"{self.thrust:.1f}" if self.thrust is not None else f"{INVALID_READING:.1f}"
         self._send(

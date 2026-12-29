@@ -83,7 +83,7 @@ public:
     // docs/SERIAL_PROTOCOL.md.
     void onPing() override {
         safety_.feedHeartbeat(millis());
-        proto_.sendAck(F("PING"), F("v1.1"));
+        proto_.sendAck(F("PING"), F("v1.2"));
     }
 
     void onHeartbeat() override {

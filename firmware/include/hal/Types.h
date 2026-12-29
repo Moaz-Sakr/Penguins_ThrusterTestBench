@@ -46,7 +46,8 @@ enum class ThrustMode : uint8_t {
     DIGITAL_SCALE = 2   // The operator reads a scale and types the value in the PC app
 };
 
-// Both profiles run the same stages. They differ in the evaluation, which the PC app does.
+// Profile A: one long hold at a fixed PWM.
+// Profile B: two full-power holds with a recovery stage at reduced speed (or neutral) between them.
 enum class TestProfileId : uint8_t {
     PROFILE_A_ENDURANCE = 0,
     PROFILE_B_REPEATABILITY = 1
@@ -63,12 +64,13 @@ enum class SystemState : uint8_t {
 };
 
 // Stages of a profile in the order they run. NONE outside of RUNNING.
+// Profile A ends after RAMP_DOWN_1, Profile B runs all of them.
 enum class TestStage : uint8_t {
     NONE = 0,
     RAMP_UP_1 = 1,
     HOLD_1 = 2,       // Full power
     RAMP_DOWN_1 = 3,
-    RECOVERY = 4,     // Pause at neutral
+    RECOVERY = 4,     // Profile B: recoveryPulseUs
     RAMP_UP_2 = 5,
     HOLD_2 = 6,       // Full power again, compared with HOLD_1
     RAMP_DOWN_2 = 7
@@ -112,13 +114,16 @@ struct RuntimeTestConfig {
     uint16_t neutralPulseUs;      // Motor stopped
     uint16_t maxPulseUs;          // Full forward
     uint16_t rampRateUsPerSec;    // How fast the pulse width may change
-    uint32_t hold1DurationMs;
-    uint32_t recoveryDurationMs;
-    uint32_t hold2DurationMs;
+    uint32_t hold1DurationMs;     // Profile B
+    uint32_t recoveryDurationMs;  // Profile B
+    uint32_t hold2DurationMs;     // Profile B
     float maxMosfetTempC;         // Reaching one of these three limits stops the motor
     float maxHeatsinkTempC;
     float maxCurrentA;
     ThrustMode thrustMode;
+    uint16_t endurancePulseUs;    // Profile A: PWM of the hold
+    uint32_t enduranceDurationMs; // Profile A: duration of the hold
+    uint16_t recoveryPulseUs;     // Profile B: PWM of the recovery stage, neutral or faster
 };
 
 } // namespace TestBench

@@ -74,6 +74,7 @@ class ExecutionCard(Card):
     def _select_profile(self, index: int) -> None:
         self._controller.profile = Profile(index)
         self._profile_title.setText(self._controller.profile.title)
+        self.refresh()
 
     def _on_run_started(self, path) -> None:
         self._last_run = None
@@ -92,7 +93,8 @@ class ExecutionCard(Card):
     def _hint_text(self, start_blocker: str) -> tuple[str, str]:
         """One line under the progress bar: what matters most right now, and its tone."""
         controller = self._controller
-        unread = [stage for stage in HOLDS if stage not in controller.read_stages]
+        expected_holds = (Stage.HOLD_1,) if controller.profile is Profile.A else HOLDS
+        unread = [stage for stage in expected_holds if stage not in controller.read_stages]
         if controller.state in TEST_STATES:
             if not controller.logger.active:
                 return "This run is not being logged", "danger"
@@ -119,7 +121,7 @@ class ExecutionCard(Card):
         set_available(self._start, blocker, f"Runs Profile {controller.profile.name}")
         set_available(self._tare, controller.tare_blocker(), "Zeroes the current sensor, and the load cell if there is one")
         self._profile.setEnabled(controller.state not in TEST_STATES)
-        self._progress.set_config(controller.config)
+        self._progress.set_config(controller.config, controller.profile)
 
         hint, tone = self._hint_text(blocker)
         self._hint.setText(hint)
@@ -147,7 +149,7 @@ class ExecutionCard(Card):
         elapsed = self._controller.run_elapsed_s
         if elapsed is not None:
             self._last_elapsed_s = elapsed
-        planned = clock(self._controller.config.total_time_s())
+        planned = clock(self._controller.config.total_time_s(self._controller.profile))
         self._elapsed.setText(f"{clock(self._last_elapsed_s)} / {planned}")
 
 

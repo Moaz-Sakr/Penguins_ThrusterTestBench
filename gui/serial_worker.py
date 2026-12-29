@@ -162,7 +162,7 @@ class LinkWorker(QThread):
                     self._write(port, "PING")
                     next_ping = now + PING_RETRY_S
                 elif now - opened > HANDSHAKE_TIMEOUT_S:
-                    raise LinkError("No reply to PING. Check the port and that firmware v1.1 is flashed.")
+                    raise LinkError("No reply to PING. Check the port and that the firmware is flashed.")
                 continue
 
             if now >= next_heartbeat and now - self._ui_alive < UI_TIMEOUT_S:

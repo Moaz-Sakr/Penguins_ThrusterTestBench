@@ -1,4 +1,4 @@
-"""Serial protocol v1.1, see docs/SERIAL_PROTOCOL.md.
+"""Serial protocol v1.2, see docs/SERIAL_PROTOCOL.md.
 
 Constants, message parsing and configuration checks. No Qt and no I/O here.
 """
@@ -8,11 +8,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from enum import IntEnum
 
-PROTOCOL_VERSION = "v1.1"
+PROTOCOL_VERSION = "v1.2"
 BAUD_RATE = 115200
 HEARTBEAT_PERIOD_S = 0.4  # Must stay well below COMM_TIMEOUT_MS
 COMM_TIMEOUT_MS = 1500  # Copy of COMM_TIMEOUT_MS: the controller goes to neutral after this long without a frame
-MAX_LINE_LENGTH = 95  # The controller rejects longer lines
+MAX_LINE_LENGTH = 111  # The controller rejects longer lines
 INVALID_READING = -999.0  # Sent in place of a reading that is not valid
 
 
@@ -50,14 +50,14 @@ class ThrustMode(IntEnum):
 
 
 class Profile(IntEnum):
-    """Both profiles run the same stages. B is meant for comparing the two holds."""
+    """A: one long hold at a fixed PWM. B: two full-power holds with a recovery stage between them."""
 
     A = 0
     B = 1
 
     @property
     def title(self) -> str:
-        return "Full Load Endurance" if self is Profile.A else "Power Repeatability"
+        return "Continuous Endurance" if self is Profile.A else "Continuous Cyclic Load"
 
 
 # A profile is running / the motor may turn
@@ -87,14 +87,14 @@ DURATION_MAX_MS = 2**32 - 1
 # Fixed in the firmware, not part of CFG
 # VOLTAGE_RANGE_V   = VOLTAGE_DIVIDER.minValidVolts, .maxValidVolts
 # ARMING_STEPS_MS   = ESC.armStage1HoldMs, .armStage2HoldMs, .armSettleHoldMs
-VOLTAGE_RANGE_V = (9.0, 12.4)
+VOLTAGE_RANGE_V = (9.0, 13.0)
 ARMING_STEPS_MS = (5000, 500, 1000)
 ARMING_TIME_S = sum(ARMING_STEPS_MS) / 1000
 
 
 @dataclass(frozen=True)
 class TestConfig:
-    """The 11 CFG fields in protocol order. The defaults match DEFAULT_TEST_CONFIG."""
+    """The 14 CFG fields in protocol order. The defaults match DEFAULT_TEST_CONFIG."""
 
     min_us: int = 1100
     neutral_us: int = 1500
@@ -107,6 +107,9 @@ class TestConfig:
     max_heatsink_c: float = 70.0
     max_current_a: float = 15.0
     thrust_mode: ThrustMode = ThrustMode.DIGITAL_SCALE
+    endurance_us: int = 1850  # Profile A
+    endurance_ms: int = 30000  # Profile A
+    recovery_us: int = 1650  # Profile B, neutral_us stops the motor during the recovery
 
     def to_command(self) -> str:
         """The CFG line for the controller."""
@@ -114,20 +117,21 @@ class TestConfig:
             f"CFG,{self.min_us},{self.neutral_us},{self.max_us},{self.ramp_us_per_s},"
             f"{self.hold1_ms},{self.recovery_ms},{self.hold2_ms},"
             f"{self.max_mosfet_c:.1f},{self.max_heatsink_c:.1f},{self.max_current_a:.1f},"
-            f"{int(self.thrust_mode)}"
+            f"{int(self.thrust_mode)},{self.endurance_us},{self.endurance_ms},{self.recovery_us}"
         )
 
     @classmethod
     def from_command(cls, line: str) -> "TestConfig | None":
         """Reads a CFG line typed in the console. None if it is not a complete one."""
         fields = line.strip().split(",")
-        if len(fields) != 12 or fields[0] != "CFG":
+        if len(fields) != 15 or fields[0] != "CFG":
             return None
         try:
             return cls(
                 *(int(value) for value in fields[1:8]),
                 *(float(value) for value in fields[8:11]),
                 ThrustMode(int(fields[11])),
+                *(int(value) for value in fields[12:]),
             )
         except ValueError:
             return None
@@ -136,18 +140,22 @@ class TestConfig:
         """Checks against the firmware rules. Returns {field name: message}, empty when valid."""
         found: dict[str, str] = {}
 
-        for name in ("min_us", "neutral_us", "max_us"):
+        for name in ("min_us", "neutral_us", "max_us", "endurance_us", "recovery_us"):
             if not PWM_MIN_US <= getattr(self, name) <= PWM_MAX_US:
                 found[name] = f"Allowed: {PWM_MIN_US} to {PWM_MAX_US} \u00b5s"
         if "min_us" not in found and self.min_us >= self.neutral_us:
             found["min_us"] = "Must be below neutral"
         if "max_us" not in found and self.max_us <= self.neutral_us:
             found["max_us"] = "Must be above neutral"
+        if "endurance_us" not in found and not self.neutral_us < self.endurance_us <= self.max_us:
+            found["endurance_us"] = "Above neutral, up to maximum"
+        if "recovery_us" not in found and not self.neutral_us <= self.recovery_us < self.max_us:
+            found["recovery_us"] = "Neutral or above, below maximum"
 
         if not 1 <= self.ramp_us_per_s <= RAMP_MAX_US_PER_S:
             found["ramp_us_per_s"] = f"Allowed: 1 to {RAMP_MAX_US_PER_S} \u00b5s/s"
 
-        for name in ("hold1_ms", "recovery_ms", "hold2_ms"):
+        for name in ("hold1_ms", "recovery_ms", "hold2_ms", "endurance_ms"):
             if not 0 <= getattr(self, name) <= DURATION_MAX_MS:
                 found[name] = f"Allowed: 0 to {DURATION_MAX_MS // 1000} s"
 
@@ -166,22 +174,30 @@ class TestConfig:
         values["thrust_mode"] = self.thrust_mode.name
         return values
 
-    def stage_durations_s(self) -> dict[Stage, float]:
-        """Planned duration of every stage. The ramps follow from the PWM span and the ramp rate."""
-        ramp_s = (self.max_us - self.neutral_us) / self.ramp_us_per_s
+    def stage_durations_s(self, profile: Profile = Profile.B) -> dict[Stage, float]:
+        """Planned duration of every stage for the selected profile."""
+        if profile is Profile.A:
+            ramp_s = (self.endurance_us - self.neutral_us) / self.ramp_us_per_s
+            return {
+                Stage.RAMP_UP_1: ramp_s,
+                Stage.HOLD_1: self.endurance_ms / 1000,
+                Stage.RAMP_DOWN_1: ramp_s,
+            }
+        ramp_up_s = (self.max_us - self.neutral_us) / self.ramp_us_per_s
+        ramp_mid_s = (self.max_us - self.recovery_us) / self.ramp_us_per_s
         return {
-            Stage.RAMP_UP_1: ramp_s,
+            Stage.RAMP_UP_1: ramp_up_s,
             Stage.HOLD_1: self.hold1_ms / 1000,
-            Stage.RAMP_DOWN_1: ramp_s,
+            Stage.RAMP_DOWN_1: ramp_mid_s,
             Stage.RECOVERY: self.recovery_ms / 1000,
-            Stage.RAMP_UP_2: ramp_s,
+            Stage.RAMP_UP_2: ramp_mid_s,
             Stage.HOLD_2: self.hold2_ms / 1000,
-            Stage.RAMP_DOWN_2: ramp_s,
+            Stage.RAMP_DOWN_2: ramp_up_s,
         }
 
-    def total_time_s(self) -> float:
+    def total_time_s(self, profile: Profile = Profile.B) -> float:
         """Planned time from START to the end, including the arming sequence."""
-        return ARMING_TIME_S + sum(self.stage_durations_s().values())
+        return ARMING_TIME_S + sum(self.stage_durations_s(profile).values())
 
 
 # ---------------------------------------------------------------- Faults
@@ -213,6 +229,7 @@ FAULTS = (
     Fault(1 << 11, "SENSOR_THRUST", "Load cell (HX711) not responding"),
 )
 FAULT_SW_ESTOP = FAULTS[0].mask
+FAULT_THERMISTORS = sum(fault.mask for fault in FAULTS if fault.name.endswith("_NTC"))
 
 
 def decode_faults(mask: int) -> list[Fault]:
@@ -235,7 +252,7 @@ ERROR_TEXT = {
     "INVALID_ARG_COUNT": "wrong number of values",
     "INVALID_PROFILE": "unknown profile",
     "INVALID_THRUST_MODE": "unknown thrust mode",
-    "INVALID_RANGE": "PWM order must be min < neutral < max, and the ramp above 0",
+    "INVALID_RANGE": "PWM order must be min < neutral < max with both profile values in between, and the ramp above 0",
     "OUT_OF_LIMITS": "a value exceeds the firmware ceilings",
     "OUT_OF_RANGE": "pulse outside the configured minimum and maximum",
     "PRECHECK_FAILED": "the pre-test check failed",
