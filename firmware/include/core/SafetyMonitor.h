@@ -43,7 +43,7 @@ public:
     // Sensors with the status DISABLED never cause a fault.
     uint16_t evaluate(
         uint32_t nowMs,
-        bool isActivelyRunning,
+        bool needsHeartbeat,
         const RuntimeTestConfig& cfg,
         const SensorReading& voltage,
         const SensorReading& current,
@@ -58,12 +58,12 @@ public:
             faults |= Fault::HW_ESTOP;
         }
 
-        // 2. PC silent. Only matters while the motor may turn
-        if (isActivelyRunning && ((nowMs - lastHeartbeatMs_) > Config::COMM_TIMEOUT_MS)) {
+        // 2. PC silent. Matters from ARM on, also while the motor stands still
+        if (needsHeartbeat && ((nowMs - lastHeartbeatMs_) > Config::COMM_TIMEOUT_MS)) {
             faults |= Fault::COMM_TIMEOUT;
         }
 
-        // 3. Battery voltage
+        // 3. Output of the Buck converter
         if (voltage.status == SensorStatus::DISCONNECTED) {
             faults |= Fault::SENSOR_VOLTAGE;
         } else if (voltage.status == SensorStatus::OUT_OF_RANGE) {
@@ -107,7 +107,7 @@ public:
         return latchedFaults_;
     }
 
-    // Asked before START and MANUAL. Stricter than evaluate(): every enabled sensor must have a
+    // Asked before ARM, START and MANUAL. Stricter than evaluate(): every enabled sensor must have a
     // valid reading. Returns Fault::NONE if the motor may start, otherwise the reasons.
     uint16_t checkPreTestInterlock(
         const RuntimeTestConfig& cfg,

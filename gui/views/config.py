@@ -9,19 +9,23 @@ from PySide6.QtWidgets import QComboBox, QGridLayout, QHBoxLayout, QLineEdit, QV
 
 import theme
 from controller import BenchController
+from messages import message
 from protocol import (
     CURRENT_MAX_A,
     HEATSINK_MAX_C,
     MOSFET_MAX_C,
+    PROFILE_FIELDS,
     PWM_MAX_US,
     PWM_MIN_US,
     RAMP_MAX_US_PER_S,
+    SWEEP_STEP_US,
     THRUST_MODE_LABELS,
     Profile,
     TestConfig,
 )
+from views.controls import ThrusterIdEdit
 from views.plots import TimePlot, legend_entry
-from views.widgets import Card, StatusPill, button, clock, label, scrollable, set_available
+from views.widgets import Card, StatusPill, ToggleSwitch, button, clock, label, scrollable, set_available
 
 
 @dataclass(frozen=True)
@@ -36,25 +40,35 @@ class FieldSpec:
     factor: int = 1  # Protocol units per displayed unit
 
 
-PWM_FIELDS = (
-    FieldSpec("min_us", "Minimum", "\u00b5s", f"{PWM_MIN_US} to {PWM_MAX_US}, below neutral"),
-    FieldSpec("neutral_us", "Neutral", "\u00b5s", "1500 for this bidirectional ESC"),
-    FieldSpec("max_us", "Maximum", "\u00b5s", f"{PWM_MIN_US} to {PWM_MAX_US}, above neutral"),
-    FieldSpec("ramp_us_per_s", "Ramp rate", "\u00b5s/s", f"1 to {RAMP_MAX_US_PER_S}"),
-    FieldSpec("endurance_us", "Profile A hold", "\u00b5s", "Above neutral, up to maximum"),
-    FieldSpec("recovery_us", "Profile B recovery", "\u00b5s", "Neutral stops the motor"),
-)
-TIME_FIELDS = (
-    FieldSpec("endurance_ms", "Profile A hold", "s", "One long hold", 1, 1000),
-    FieldSpec("hold1_ms", "Profile B hold 1", "s", "First full-power stage", 1, 1000),
-    FieldSpec("recovery_ms", "Profile B recovery", "s", "Between the holds", 1, 1000),
-    FieldSpec("hold2_ms", "Profile B hold 2", "s", "Second full-power stage", 1, 1000),
+COMMON_FIELDS = (
+    FieldSpec("min_us", "Minimum", "\u00b5s", f"{PWM_MIN_US}\u2013{PWM_MAX_US}, below Neutral"),
+    FieldSpec("neutral_us", "Neutral", "\u00b5s", "Motor stop, 1500 for this ESC"),
+    FieldSpec("max_us", "Maximum", "\u00b5s", f"{PWM_MIN_US}\u2013{PWM_MAX_US}, above Neutral"),
+    FieldSpec("ramp_us_per_s", "Ramp rate", "\u00b5s/s", f"1\u2013{RAMP_MAX_US_PER_S}"),
 )
 LIMIT_FIELDS = (
-    FieldSpec("max_mosfet_c", "MOSFET temperature", "\u00b0C", f"Up to {MOSFET_MAX_C:.0f}", 1),
-    FieldSpec("max_heatsink_c", "Heatsink temperature", "\u00b0C", f"Up to {HEATSINK_MAX_C:.0f}", 1),
-    FieldSpec("max_current_a", "Current, either direction", "A", f"Up to {CURRENT_MAX_A:.0f}", 1),
+    FieldSpec("max_mosfet_c", "MOSFET temperature", "\u00b0C", f"Max {MOSFET_MAX_C:.0f}", 1),
+    FieldSpec("max_heatsink_c", "Heatsink temperature", "\u00b0C", f"Max {HEATSINK_MAX_C:.0f}", 1),
+    FieldSpec("max_current_a", "Current", "A", f"Max {CURRENT_MAX_A:.0f}, both directions", 1),
 )
+PROFILE_SPECS = {
+    Profile.A: (
+        FieldSpec("endurance_us", "Hold PWM", "\u00b5s", "Above Neutral, up to Maximum"),
+        FieldSpec("endurance_ms", "Hold time", "s", "", 1, 1000),
+    ),
+    Profile.B: (
+        FieldSpec("hold1_ms", "Hold 1 time", "s", "At Maximum", 1, 1000),
+        FieldSpec("hold2_ms", "Hold 2 time", "s", "At Maximum", 1, 1000),
+        FieldSpec("recovery_us", "Recovery PWM", "\u00b5s", "Neutral = motor stop"),
+        FieldSpec("recovery_ms", "Recovery time", "s", "Between holds", 1, 1000),
+    ),
+    Profile.C: (
+        FieldSpec("sweep_start_us", "First step", "\u00b5s", "Above Neutral"),
+        FieldSpec("sweep_end_us", "Last step", "\u00b5s", "Up to Maximum"),
+        FieldSpec("sweep_step_us", "Step size", "\u00b5s", f"{SWEEP_STEP_US[0]}\u2013{SWEEP_STEP_US[1]}"),
+        FieldSpec("sweep_hold_ms", "Time per step", "s", "10 s for scale, 5 s for load cell", 1, 1000),
+    ),
+}
 
 
 class NumberField(QWidget):
@@ -68,14 +82,14 @@ class NumberField(QWidget):
         self._edit.textEdited.connect(on_change)
         self._message = label(spec.hint, "muted")
         unit = label(spec.unit, "muted")
-        unit.setFixedWidth(34)
+        unit.setFixedWidth(32)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addWidget(self._edit, 1)
         row.addWidget(unit)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(2)
         layout.addWidget(label(spec.title))
         layout.addLayout(row)
         layout.addWidget(self._message)
@@ -98,14 +112,19 @@ class NumberField(QWidget):
             return round(number, self.spec.decimals)
         return int(number) if number.is_integer() else None
 
-    def show_error(self, message: str) -> None:
-        self._message.setText(message or self.spec.hint)
-        theme.restyle(self._message, tone="danger" if message else "")
-        theme.restyle(self._edit, invalid=bool(message))
+    def show_error(self, message: str, blocking: bool = True) -> None:
+        """Red for a value that blocks APPLY, amber for one of a profile that is not selected."""
+        self._message.setText(message or self.spec.hint or " ")
+        theme.restyle(self._message, tone=("danger" if blocking else "warn") if message else "")
+        theme.restyle(self._edit, invalid=bool(message) and blocking)
 
 
 class ConfigView(QWidget):
-    """The form is independent of the active configuration until APPLY is confirmed."""
+    """The form is independent of the active configuration until APPLY is confirmed.
+
+    Only the common values and those of the selected profile have to be valid. A wrong value of
+    another profile is marked, but the last applied one stays in use, so it never blocks a test.
+    """
 
     title = "Test Config"
 
@@ -114,36 +133,59 @@ class ConfigView(QWidget):
         self._controller = controller
         self._shown = controller.config
         self._fields = [
-            NumberField(spec, self._on_edited) for spec in (*PWM_FIELDS, *TIME_FIELDS, *LIMIT_FIELDS)
+            NumberField(spec, self._on_edited)
+            for spec in (*COMMON_FIELDS, *LIMIT_FIELDS, *(spec for specs in PROFILE_SPECS.values() for spec in specs))
         ]
         by_name = {field.spec.name: field for field in self._fields}
 
+        self._reverse = ToggleSwitch()
+        self._reverse.toggled.connect(self._on_edited)
+        self._checked_profile = controller.profile
+
         self._sync = StatusPill()
+        self._scope = label("", "muted")
+        self._scope.setToolTip("Profile selected on Live Dashboard. Values of other profiles do not block")
         self._command = label("", "mono")
-        self._apply = button("APPLY (CFG)", "primary")
+        self._apply = button("APPLY", "primary")
+        self._apply.setFixedWidth(96)
         self._apply.clicked.connect(self._on_apply)
         self._revert = button("Revert")
+        self._revert.setToolTip("Back to applied values")
         self._revert.clicked.connect(lambda: self._load(self._controller.config))
-        defaults = button("Firmware defaults")
+        defaults = button("Defaults")
+        defaults.setToolTip("Loads firmware defaults, APPLY sends them")
         defaults.clicked.connect(lambda: self._load(TestConfig()))
         actions = QHBoxLayout()
-        actions.setSpacing(10)
+        actions.setSpacing(8)
         actions.addWidget(self._sync)
+        actions.addWidget(self._scope)
         actions.addStretch()
         actions.addWidget(defaults)
         actions.addWidget(self._revert)
         actions.addWidget(self._apply)
-        action_card = Card(margin=14)
+        action_card = Card(margin=10)
         action_card.body.addLayout(actions)
         action_card.body.addWidget(self._command)
 
         grid = QGridLayout()
-        grid.setSpacing(12)
-        grid.addWidget(self._group("PWM", "Pulse range and ramp", by_name, PWM_FIELDS), 0, 0)
-        grid.addWidget(self._group("Timing", "The ramps follow from the PWM values", by_name, TIME_FIELDS), 0, 1)
-        grid.addWidget(self._group("Shutdown limits", "The controller goes to neutral when one is reached", by_name, LIMIT_FIELDS), 1, 0)
-        grid.addWidget(self._bench_card(), 1, 1)
-        grid.addWidget(self._preview_card(), 2, 0, 1, 2)
+        grid.setSpacing(8)
+        profile_cards = {
+            profile: self._group(f"Profile {profile.name}: {profile.title}", subtitle, by_name, PROFILE_SPECS[profile])
+            for profile, subtitle in (
+                (Profile.A, "One hold at fixed PWM"),
+                (Profile.B, "Two holds at Maximum, recovery in between"),
+                (Profile.C, "One hold per PWM step, source of the lookup table"),
+            )
+        }
+        self._add_reverse_switch(profile_cards[Profile.C])
+        grid.addWidget(self._group("PWM", "All profiles", by_name, COMMON_FIELDS), 0, 0)
+        grid.addWidget(self._bench_card(), 0, 1)
+        grid.addWidget(profile_cards[Profile.A], 1, 0)
+        grid.addWidget(profile_cards[Profile.B], 1, 1)
+        grid.addWidget(profile_cards[Profile.C], 2, 0)
+        limits_text = "Neutral and disarm when reached"
+        grid.addWidget(self._group("Shutdown limits", limits_text, by_name, LIMIT_FIELDS), 2, 1)
+        grid.addWidget(self._preview_card(), 3, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
 
@@ -154,7 +196,7 @@ class ConfigView(QWidget):
         content_layout.addStretch()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
         layout.addWidget(action_card)
         layout.addWidget(scrollable(content), 1)
 
@@ -166,8 +208,8 @@ class ConfigView(QWidget):
     def _group(title: str, subtitle: str, fields: dict[str, NumberField], specs) -> Card:
         card = Card(title, subtitle)
         grid = QGridLayout()
-        grid.setHorizontalSpacing(18)
-        grid.setVerticalSpacing(12)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
         for index, spec in enumerate(specs):
             grid.addWidget(fields[spec.name], index // 2, index % 2)
         grid.setColumnStretch(0, 1)
@@ -176,8 +218,17 @@ class ConfigView(QWidget):
         card.body.addStretch()
         return card
 
+    def _add_reverse_switch(self, card: Card) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self._reverse)
+        row.addWidget(label("Reverse sweep"))
+        self._steps = label("", "muted")
+        row.addWidget(self._steps, 1)
+        card.body.insertLayout(card.body.count() - 1, row)
+
     def _bench_card(self) -> Card:
-        card = Card("Bench", "The thrust method is part of CFG. The other entries go into the log file.")
+        card = Card("Bench", "Saved with every run")
         self._thrust_mode = QComboBox()
         self._thrust_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for mode, text in THRUST_MODE_LABELS.items():
@@ -185,21 +236,20 @@ class ConfigView(QWidget):
         self._thrust_mode.activated.connect(self._on_edited)
 
         identity = self._controller.identity
-        self._thruster_id = QLineEdit(identity.thruster_id)
-        self._thruster_id.setPlaceholderText("For example T-03")
+        self._thruster_id = ThrusterIdEdit(self._controller)
         self._esc = QLineEdit(identity.esc)
+        self._esc.textChanged.connect(lambda text: self._controller.set_identity(esc=text.strip()))
         self._notes = QLineEdit(identity.notes)
-        self._notes.setPlaceholderText("Propeller, battery, water or air")
-        for edit in (self._thruster_id, self._esc, self._notes):
-            edit.textChanged.connect(self._store_identity)
+        self._notes.setPlaceholderText("Propeller, water or air")
+        self._notes.textChanged.connect(lambda text: self._controller.set_identity(notes=text.strip()))
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(18)
-        grid.setVerticalSpacing(4)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(2)
         for index, (text, widget) in enumerate(
             (
                 ("Thrust measurement", self._thrust_mode),
-                ("Thruster ID", self._thruster_id),
+                ("Thruster ID (required)", self._thruster_id),
                 ("ESC", self._esc),
                 ("Notes", self._notes),
             )
@@ -207,7 +257,7 @@ class ConfigView(QWidget):
             row, column = (index // 2) * 3, index % 2
             grid.addWidget(label(text), row, column)
             grid.addWidget(widget, row + 1, column)
-            grid.setRowMinimumHeight(row + 2, 12)
+            grid.setRowMinimumHeight(row + 2, 8)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         card.body.addLayout(grid)
@@ -219,44 +269,65 @@ class ConfigView(QWidget):
         card.title_row.addWidget(legend_entry("Profile A", theme.SERIES_A))
         card.title_row.addSpacing(8)
         card.title_row.addWidget(legend_entry("Profile B", theme.SERIES_B))
+        card.title_row.addSpacing(8)
+        card.title_row.addWidget(legend_entry("Profile C", theme.SERIES_C))
         card.title_row.addSpacing(16)
         self._total = label("", "value")
         card.title_row.addWidget(self._total)
         self._preview = TimePlot()
-        self._preview.setFixedHeight(170)
-        self._curve_a = self._preview.add_curve(theme.SERIES_A)
-        self._curve_b = self._preview.add_curve(theme.SERIES_B)
+        self._preview.setFixedHeight(150)
+        self._curves = {
+            Profile.A: self._preview.add_curve(theme.SERIES_A),
+            Profile.B: self._preview.add_curve(theme.SERIES_B),
+            Profile.C: self._preview.add_curve(theme.SERIES_C),
+        }
         card.body.addWidget(self._preview)
         return card
 
     # ---------------------------------------------------------------- Behavior
-    def _store_identity(self) -> None:
-        """These entries are not sent, they only go into the next log file."""
-        identity = self._controller.identity
-        identity.thruster_id = self._thruster_id.text().strip()
-        identity.esc = self._esc.text().strip()
-        identity.notes = self._notes.text().strip()
-
     def _load(self, config: TestConfig) -> None:
         for field in self._fields:
             field.show_value(config)
+        self._reverse.blockSignals(True)
+        self._reverse.setChecked(config.sweep_reverse)
+        self._reverse.blockSignals(False)
         self._thrust_mode.setCurrentIndex(self._thrust_mode.findData(config.thrust_mode))
         self._on_edited()
 
     def _read_form(self) -> TestConfig | None:
-        """The configuration in the form, or None while it contains errors."""
+        """The configuration in the form, or None while a value that matters now is wrong."""
+        applied, selected = self._controller.config, self._controller.profile
         values = {field.spec.name: field.value() for field in self._fields}
-        numeric = {name: value for name, value in values.items() if value is not None}
-        config = replace(TestConfig(), **numeric, thrust_mode=self._thrust_mode.currentData())
-        errors = config.errors()
+        missing = {
+            field.spec.name: "Not a number" if field.spec.decimals else "Not a whole number"
+            for field in self._fields
+            if values[field.spec.name] is None
+        }
+        config = replace(
+            applied,
+            **{name: value for name, value in values.items() if value is not None},
+            thrust_mode=self._thrust_mode.currentData(),
+            sweep_reverse=self._reverse.isChecked(),
+        )
+        blocking = config.errors() | config.profile_errors(selected)
+        unused: dict[str, str] = {}
+        for profile in Profile:
+            if profile is not selected:
+                unused |= config.profile_errors(profile)
+                unused |= {name: text for name, text in missing.items() if name in PROFILE_FIELDS[profile]}
+        blocking |= {name: text for name, text in missing.items() if name not in unused}
         for field in self._fields:
             name = field.spec.name
-            if values[name] is None:
-                errors[name] = "Enter a whole number" if not field.spec.decimals else "Enter a number"
-            field.show_error(errors.get(name, ""))
-        return None if errors else config
+            if name in unused:
+                field.show_error(f"{unused[name]}, not used by Profile {selected.name}", blocking=False)
+            else:
+                field.show_error(blocking.get(name, ""))
+        if blocking:
+            return None
+        return replace(config, **{name: getattr(applied, name) for name in unused})
 
     def _on_edited(self) -> None:
+        self._checked_profile = self._controller.profile
         self._form = self._read_form()
         if self._form is not None:
             self._draw_preview(self._form)
@@ -267,6 +338,8 @@ class ConfigView(QWidget):
         if self._controller.config != self._shown:
             self._shown = self._controller.config
             self._load(self._shown)
+        elif self._controller.profile is not self._checked_profile:
+            self._on_edited()  # Other fields matter now
         else:
             self._refresh()
 
@@ -279,37 +352,49 @@ class ConfigView(QWidget):
         controller = self._controller
         edited = self._form != controller.config
         if self._form is None:
-            self._sync.set("Invalid values", "danger")
-            blocker = "Correct the marked values first"
+            self._sync.set("INVALID", "danger")
+            blocker = message("INVALID VALUES", "", "Correct marked fields.")
         else:
-            blocker = controller.config_blocker() if controller.online else ""
+            blocker = controller.config_blocker() if controller.online else None
             if edited:
-                self._sync.set("Not applied", "warn")
+                self._sync.set("NOT APPLIED", "warn")
             elif controller.config_synced:
-                self._sync.set("Confirmed by controller", "ok")
-                blocker = blocker or "The controller already uses these values"
+                self._sync.set("APPLIED", "ok")
+                blocker = blocker or "No changes"
             else:
-                self._sync.set("Sent on connect" if not controller.online else "Not confirmed", "")
+                self._sync.set("SENT ON CONNECT" if not controller.online else "NOT CONFIRMED", "")
                 if not controller.online:
-                    blocker = "Connect first, the values are then sent automatically"
-        self._command.setText(self._form.to_command() if self._form else " ")  # Blank keeps the height
+                    blocker = "Values are sent on connect"
+        self._scope.setText(f"Validated for Profile {controller.profile.name}")
+        lines = f"{self._form.to_command()}\n{self._form.to_sweep_command()}" if self._form else " \n "
+        self._command.setText(lines)  # Two lines even when empty, so the page does not jump
         self._revert.setEnabled(edited)
-        set_available(self._apply, blocker, "Sends CFG and waits for ACK,CFG")
+        set_available(self._apply, blocker, "Sends CFG and SWEEP to controller")
 
     def _draw_preview(self, config: TestConfig) -> None:
+        """The planned PWM of every profile whose settings are valid."""
         low, high = config.neutral_us, config.max_us
-        end_us, rec_us = config.endurance_us, config.recovery_us
-        dur_a = list(config.stage_durations_s(Profile.A).values())
-        dur_b = list(config.stage_durations_s(Profile.B).values())
-        times_a = np.concatenate(([0.0], np.cumsum(dur_a)))
-        times_b = np.concatenate(([0.0], np.cumsum(dur_b)))
-        self._curve_a.setData(times_a, np.array((low, end_us, end_us, low), dtype=float))
-        self._curve_b.setData(times_b, np.array((low, high, high, rec_us, rec_us, high, high, low), dtype=float))
-        peak = max(high, end_us)
-        margin = max(20.0, (peak - low) * 0.12)
-        self._preview.set_left_range(low - margin, peak + margin)
-        end_x = max(float(times_a[-1]), float(times_b[-1])) or 1.0
-        self._preview.setXRange(0, end_x, padding=0.01)
-        self._total.setText(
-            f"A {clock(config.total_time_s(Profile.A))}  B {clock(config.total_time_s(Profile.B))}  incl. arming"
-        )
+        levels = {
+            Profile.A: (low, config.endurance_us, config.endurance_us, low),
+            Profile.B: (low, high, high, config.recovery_us, config.recovery_us, high, high, low),
+        }
+        totals, end_s, lowest = [], 1.0, low
+        for profile, curve in self._curves.items():
+            if config.profile_errors(profile):
+                curve.setData([], [])
+                totals.append(f"{profile.name} --")
+                continue
+            if profile is Profile.C:
+                times, pulses = zip(*config.sweep_path())
+            else:
+                times = np.concatenate(([0.0], np.cumsum(list(config.stage_durations_s(profile).values()))))
+                pulses = levels[profile]
+            curve.setData(np.array(times, dtype=float), np.array(pulses, dtype=float))
+            totals.append(f"{profile.name} {clock(config.total_time_s(profile))}")
+            end_s, lowest = max(end_s, float(times[-1])), min(lowest, *pulses)
+        margin = max(20.0, (high - lowest) * 0.12)
+        self._preview.set_left_range(lowest - margin, high + margin)
+        self._preview.setXRange(0, end_s, padding=0.01)
+        self._total.setText("  ".join(totals))
+        steps = config.sweep_steps()
+        self._steps.setText(f"{len(steps)} steps, {steps[0]} \u2192 {steps[-1]} \u00b5s" if steps else "")

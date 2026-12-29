@@ -14,7 +14,10 @@ class ICommandHandler {
 public:
     virtual void onPing() = 0;
     virtual void onHeartbeat() = 0;
-    virtual void onConfigure(const RuntimeTestConfig& newCfg) = 0;
+    virtual void onConfigure(const RuntimeTestConfig& newCfg) = 0;  // newCfg.sweep is not set
+    virtual void onConfigureSweep(const SweepConfig& newSweep) = 0;
+    virtual void onArm() = 0;
+    virtual void onDisarm() = 0;
     virtual void onStartProfile(TestProfileId profile) = 0;
     virtual void onManualPwm(uint16_t pulseUs) = 0;
     virtual void onExitManual() = 0;
@@ -82,7 +85,7 @@ public:
         stream_.print(',');
         stream_.print(snap.pwmUs);
         stream_.print(',');
-        // An unexpected battery voltage is sent as measured: "13.4 V" explains the fault, "no reading" does not
+        // An unexpected bus voltage is sent as measured: "8.1 V" explains the fault, "no reading" does not
         printReading(snap.voltage, 2, true);
         stream_.print(',');
         printReading(snap.current, 2);
@@ -207,6 +210,10 @@ private:
             handler.onStop();
         } else if (strcmp(cmd, "RESET") == 0) {
             handler.onReset();
+        } else if (strcmp(cmd, "ARM") == 0) {
+            handler.onArm();
+        } else if (strcmp(cmd, "DISARM") == 0) {
+            handler.onDisarm();
         } else if (strcmp(cmd, "EXIT") == 0) {
             handler.onExitManual();
         } else if (strcmp(cmd, "TARE") == 0) {
@@ -217,7 +224,7 @@ private:
                 sendError(F("START"), F("INVALID_ARG"));
                 return;
             }
-            if (id > static_cast<uint16_t>(TestProfileId::PROFILE_B_REPEATABILITY)) {
+            if (id > static_cast<uint16_t>(TestProfileId::PROFILE_C_PERFORMANCE)) {
                 sendError(F("START"), F("INVALID_PROFILE"));
                 return;
             }
@@ -231,6 +238,8 @@ private:
             handler.onManualPwm(pulseUs);
         } else if (strcmp(cmd, "CFG") == 0) {
             parseCfg(args, handler);
+        } else if (strcmp(cmd, "SWEEP") == 0) {
+            parseSweep(args, handler);
         } else {
             sendError(F("CMD"), F("UNKNOWN"));
         }
@@ -248,7 +257,7 @@ private:
             return;
         }
 
-        RuntimeTestConfig cfg;
+        RuntimeTestConfig cfg = Config::DEFAULT_TEST_CONFIG;
         uint16_t mode = 0;
         const bool parsed =
             parseUint16(fields[0], cfg.minPulseUs) &&
@@ -287,6 +296,33 @@ private:
         }
 
         handler.onConfigure(cfg);
+    }
+
+    // The steps of Profile C. Whether they fit the PWM range is checked at START.
+    void parseSweep(char* args, ICommandHandler& handler) {
+        constexpr uint8_t FIELD_COUNT = 5;
+        uint16_t values[FIELD_COUNT];
+        for (uint8_t i = 0; i < FIELD_COUNT; ++i) {
+            const char* field = nextField(args);
+            if (field == nullptr) {
+                sendError(F("SWEEP"), F("INVALID_ARG_COUNT"));
+                return;
+            }
+            if (!parseUint16(field, values[i])) {
+                sendError(F("SWEEP"), F("INVALID_ARG"));
+                return;
+            }
+        }
+        if (args != nullptr) {
+            sendError(F("SWEEP"), F("INVALID_ARG_COUNT"));
+            return;
+        }
+        const SweepConfig sweep = {values[0], values[1], values[2], values[3], values[4] != 0};
+        if (values[4] > 1 || !Config::isWithinHardLimits(sweep)) {
+            sendError(F("SWEEP"), F("OUT_OF_LIMITS"));
+            return;
+        }
+        handler.onConfigureSweep(sweep);
     }
 
     Stream& stream_;

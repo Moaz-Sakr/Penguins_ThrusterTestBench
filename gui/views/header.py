@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QPushButton
 
 from controller import BenchController, Link
 from serial_worker import available_ports
-from views.widgets import STATE_TONES, StatusPill, button, label, set_available
+from views.widgets import STATE_NAMES, STATE_TONES, StatusPill, button, label, separator, set_available
 
 # Parts of the port descriptions of common Arduino boards and clones
 LIKELY_ARDUINO = ("arduino", "ch340", "usb-serial", "usb serial", "cp210", "ftdi")
@@ -20,39 +20,43 @@ class Header(QFrame):
         super().__init__()
         self._controller = controller
         self.setObjectName("header")
-        self.setFixedHeight(66)
+        self.setFixedHeight(50)
 
         self._title = label("", "pageTitle")
         self._ports = QComboBox()
-        self._ports.setFixedWidth(210)
-        self._ports.setPlaceholderText("Simulator (mock mode)")
+        self._ports.setFixedWidth(200)
+        self._ports.setPlaceholderText("Simulator")
+        self._ports.setToolTip("Serial port of the Arduino")
         self._refresh_ports = button("Refresh")
+        self._refresh_ports.setToolTip("Search serial ports again")
         self._refresh_ports.clicked.connect(self.reload_ports)
         self._connect = button("Connect", "primary")
-        self._connect.setFixedWidth(112)
+        self._connect.setFixedWidth(100)
         self._connect.clicked.connect(self._on_connect)
         self._state = StatusPill()
         self._state.setFixedWidth(134)  # Fits the longest state, so the bar never shifts
         self._reset = button("RESET")
+        self._reset.setToolTip("Clears latched faults once their cause is gone")
         self._reset.clicked.connect(controller.reset_faults)
         self._estop = QPushButton("E-STOP")
         self._estop.setObjectName("estop")
-        self._estop.setToolTip("Drives the ESC to neutral and latches a fault. Shortcut: Esc")
+        self._estop.setToolTip("Neutral at once, latches fault, disarms. Shortcut: Esc")
         self._estop.pressed.connect(controller.emergency_stop)  # On press, not on release
         QShortcut(QKeySequence("Esc"), self, activated=controller.emergency_stop)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(22, 0, 22, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(14, 7, 14, 7)
+        layout.setSpacing(8)
         layout.addWidget(self._title)
         layout.addStretch()
         layout.addWidget(self._ports)
         layout.addWidget(self._refresh_ports)
         layout.addWidget(self._connect)
-        layout.addSpacing(6)
+        layout.addWidget(separator())
         layout.addWidget(self._state)
-        layout.addSpacing(6)
         layout.addWidget(self._reset)
+        layout.addWidget(separator())
+        layout.addSpacing(6)
         layout.addWidget(self._estop)
 
         controller.changed.connect(self._refresh)
@@ -71,7 +75,7 @@ class Header(QFrame):
             name = description.replace(f"({device})", "").strip()
             self._ports.addItem(f"{device}  {name}" if name and name != "n/a" else device, device)
         if not ports:
-            self._ports.addItem("No serial port found", None)
+            self._ports.addItem("No serial port", None)
         index = self._ports.findData(selected) if selected else -1
         if index < 0:
             index = next(
@@ -99,8 +103,8 @@ class Header(QFrame):
         self._connect.setText("Connect" if offline else "Disconnect")
         set_available(
             self._connect,
-            "No serial port found. Plug in the controller and press Refresh." if offline and not self._ports.currentData() else "",
-            "" if offline else "Sends STOP first if the motor is active",
+            "NO SERIAL PORT \u2014 Plug in controller, click Refresh." if offline and not self._ports.currentData() else "",
+            "" if offline else "Stops motor, disarms, closes port",
         )
         self._reset.setEnabled(controller.online)
 
@@ -111,4 +115,5 @@ class Header(QFrame):
         elif controller.telemetry_stale:
             self._state.set("NO DATA", "danger")
         else:
-            self._state.set(controller.state.name, STATE_TONES.get(controller.state, ""))
+            name = STATE_NAMES.get(controller.state, controller.state.name)
+            self._state.set(name, STATE_TONES.get(controller.state, ""))

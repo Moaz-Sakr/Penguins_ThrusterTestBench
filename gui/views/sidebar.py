@@ -10,14 +10,14 @@ import theme
 from controller import BenchController, Link
 from protocol import PROTOCOL_VERSION
 from views import icons
-from views.widgets import Card, Dot, ToggleSwitch, button, label
+from views.widgets import Dot, ToggleSwitch, button, label
 
-WIDTH = 220
-LOGO_HEIGHT = 38
-HEARTBEAT_REST = "#5034D399"  # theme.OK_TEXT at 31 % opacity
+WIDTH = 188
+LOGO_HEIGHT = 30
+HEARTBEAT_REST = "#5022C55E"  # theme.OK_TEXT at 31 % opacity
 NAVIGATION = (
     ("MONITOR", (("dashboard", "Live Dashboard"), ("manual", "Manual Control"))),
-    ("TESTING", (("config", "Test Config"), ("sessions", "Sessions & Compare"))),
+    ("TESTING", (("config", "Test Config"), ("sessions", "Sessions"), ("compare", "Compare Runs"))),
 )
 
 
@@ -33,15 +33,15 @@ class Sidebar(QFrame):
         self.setObjectName("sidebar")
         self.setFixedWidth(WIDTH)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 16, 12, 14)
-        layout.setSpacing(4)
+        layout.setContentsMargins(0, 11, 0, 0)
+        layout.setSpacing(1)
         layout.addLayout(self._build_brand())
 
         self._buttons = QButtonGroup(self)
         for section, pages in NAVIGATION:
-            layout.addSpacing(18)
+            layout.addSpacing(14)
             heading = label(section, "section")
-            heading.setContentsMargins(12, 0, 0, 4)
+            heading.setContentsMargins(14, 0, 0, 3)
             layout.addWidget(heading)
             for icon_name, title in pages:
                 item = button("  " + title.replace("&", "&&"), "nav")
@@ -53,7 +53,7 @@ class Sidebar(QFrame):
         self._buttons.idClicked.connect(self.page_selected)
 
         layout.addStretch()
-        layout.addWidget(self._build_status_card())
+        layout.addWidget(self._build_status())
         controller.changed.connect(self._refresh)
         controller.heartbeat_sent.connect(self._on_heartbeat)
         self._refresh()
@@ -70,19 +70,22 @@ class Sidebar(QFrame):
         names.addWidget(label("Team Penguins", "brand"))
         names.addWidget(label("Thruster Bench", "muted"))
         brand = QHBoxLayout()
-        brand.setContentsMargins(6, 0, 0, 0)
-        brand.setSpacing(10)
+        brand.setContentsMargins(12, 0, 0, 0)
+        brand.setSpacing(9)
         brand.addWidget(logo)
         brand.addLayout(names, 1)
         return brand
 
-    def _build_status_card(self) -> Card:
-        card = Card(margin=12)
-        card.body.setSpacing(9)
+    def _build_status(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("sidebarStatus")
+        body = QVBoxLayout(panel)
+        body.setContentsMargins(14, 9, 14, 10)
+        body.setSpacing(6)
         self._heartbeat_dot = Dot()
         self._heartbeat_text = label("", "mono")
         self._mock = ToggleSwitch()
-        self._mock.setToolTip("Runs the app against a simulated controller")
+        self._mock.setToolTip("Simulated controller, no hardware needed")
         self._mock.toggled.connect(self.mock_toggled)
         self._pulse = QTimer(self)
         self._pulse.setSingleShot(True)
@@ -99,8 +102,8 @@ class Sidebar(QFrame):
             row.addStretch()
             for widget in widgets:
                 row.addWidget(widget)
-            card.body.addLayout(row)
-        return card
+            body.addLayout(row)
+        return panel
 
     def select_page(self, index: int) -> None:
         self._buttons.button(index).setChecked(True)

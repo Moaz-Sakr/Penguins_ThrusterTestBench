@@ -6,10 +6,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget
 
 from controller import BenchController
+from messages import NOT_IN_MANUAL, US, message
 from protocol import SystemState, Telemetry, ThrustMode
+from views.controls import ArmButton, StatusLines
 from views.kpis import KpiRow
 from views.plots import History, PowerPlot, ThrustPlot, chart_card
-from views.widgets import Card, button, label, set_available
+from views.widgets import Card, button, label, separator, set_available
 
 PRESETS = (-100, -50, -25, 0, 25, 50, 75, 100)  # Percent of the configured span
 CHART_WINDOW_S = 60
@@ -29,7 +31,7 @@ class ManualView(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
         layout.addWidget(self._kpis)
         layout.addWidget(self._build_control_card())
         self._charts = (PowerPlot(), ThrustPlot())
@@ -47,7 +49,7 @@ class ManualView(QWidget):
     def _build_control_card(self) -> Card:
         card = Card(
             "PWM target",
-            "Moving the slider sends nothing. RAMP TO TARGET moves the output at the configured ramp rate.",
+            "Slider and presets only set the target. RAMP TO TARGET moves the motor.",
         )
         self._slider = QSlider(Qt.Orientation.Horizontal)
         self._slider.setPageStep(25)
@@ -77,21 +79,27 @@ class ManualView(QWidget):
             presets.addWidget(preset, 0, column)
 
         self._ramp = button("RAMP TO TARGET", "primary")
-        self._ramp.setMinimumWidth(170)
+        self._ramp.setProperty("prominent", True)
+        self._ramp.setFixedWidth(158)
         self._ramp.clicked.connect(lambda: self._controller.set_manual(self._spin.value()))
         self._exit = button("EXIT")
+        self._exit.setProperty("prominent", True)
         self._exit.clicked.connect(self._controller.exit_manual)
         self._tare = button("TARE")
         self._tare.clicked.connect(self._controller.tare)
-        self._status = label("", "muted")
+        self._arm = ArmButton(self._controller)
+        self._status = StatusLines()
         actions = QHBoxLayout()
-        actions.setSpacing(10)
-        actions.addWidget(self._status, 1)
-        actions.addWidget(self._tare)
-        actions.addWidget(self._exit)
+        actions.setSpacing(8)
+        actions.addWidget(self._arm)
         actions.addWidget(self._ramp)
+        actions.addWidget(self._exit)
+        actions.addSpacing(6)
+        actions.addWidget(self._status, 1)
+        actions.addWidget(separator())
+        actions.addWidget(self._tare)
 
-        card.body.setSpacing(14)
+        card.body.setSpacing(10)
         card.body.addLayout(slider_row)
         card.body.addLayout(presets)
         card.body.addLayout(actions)
@@ -123,30 +131,27 @@ class ManualView(QWidget):
             self._history.clear()
         self._was_online = controller.online
         self._chart_stack.setCurrentIndex(1 if controller.config.thrust_mode is ThrustMode.HX711 else 0)
-        blocker = controller.manual_blocker()
-        set_available(self._ramp, blocker, "Sends MANUAL with the target above")
-        set_available(self._tare, controller.tare_blocker(), "Zeroes the current sensor, and the load cell if there is one")
+        blockers = controller.manual_blockers()
+        set_available(self._ramp, "\n".join(map(str, blockers)), "Ramps output to target at configured rate")
+        set_available(self._tare, controller.tare_blocker(), "Zeroes current sensor and load cell, motor stopped")
         in_manual = controller.online and controller.state is SystemState.MANUAL
-        set_available(self._exit, "" if in_manual else "Not in manual mode", "Returns to neutral at once and leaves manual mode")
+        exit_tip = "Neutral at once, bench stays armed"
+        set_available(self._exit, None if in_manual else NOT_IN_MANUAL, exit_tip)
         self._kpis.show_sample(None if controller.telemetry_stale else controller.telemetry, controller.config)
         self._show_target()
 
     def _show_target(self) -> None:
         controller = self._controller
-        blocker = controller.manual_blocker()
-        if blocker:
-            self._status.setText(f"{blocker}.")
+        if blockers := controller.manual_blockers():
+            self._status.show_blockers(blockers)
             return
-        current = controller.telemetry.pwm_us
-        if current == self._spin.value():
-            self._status.setText(f"Output at {current} \u00b5s.")
+        current, target = controller.telemetry.pwm_us, self._spin.value()
+        if current == target:
+            self._status.show_text(message("AT TARGET", f"output {current} {US}"), "ok")
             return
-        rate = controller.config.ramp_us_per_s
-        seconds = abs(self._spin.value() - current) / rate
-        text = f"{current} to {self._spin.value()} \u00b5s at {rate} \u00b5s/s, {seconds:.1f} s."
-        if controller.state is not SystemState.MANUAL:
-            text += " Manual mode skips the arming sequence: wait for the ESC ready tone first."
-        self._status.setText(text)
+        seconds = abs(target - current) / controller.config.ramp_us_per_s
+        ramp = f"{current} \u2192 {target} {US} in {seconds:.1f} s"
+        self._status.show_text(message("READY", ramp, "Click RAMP TO TARGET."), "ok")
 
     def _on_telemetry(self, sample: Telemetry) -> None:
         self._history.append(sample)

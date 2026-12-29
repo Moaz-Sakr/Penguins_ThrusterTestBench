@@ -29,12 +29,13 @@ namespace Config {
 // false = the sensor is not there. A "null" driver replaces it, the PC receives -999.0.
 // WARNING: false also switches off the protection that depends on the sensor. Without the
 // current sensor, for example, there is no overcurrent shutdown.
-constexpr bool ENABLE_VOLTAGE_SENSOR      = true;   // Resistor divider on the battery voltage
+constexpr bool ENABLE_VOLTAGE_SENSOR      = true;   // Resistor divider on the 12 V output of the Buck converter
 constexpr bool ENABLE_CURRENT_SENSOR      = true;   // ACS712 module in the ESC supply line
 // The thermistors are not installed yet. Until both flags are true there is NO temperature shutdown.
 constexpr bool ENABLE_MOSFET_TEMP_SENSOR  = false;  // Thermistor on the ESC MOSFETs. Set true once it is wired to A2
 constexpr bool ENABLE_HEATSINK_TEMP_SENSOR = false; // Thermistor on the ESC heatsink. Set true once it is wired to A3
-constexpr bool ENABLE_HX711_THRUST_SENSOR = false;  // Load cell removed: thrust is read on a digital scale and typed in the PC app
+constexpr bool ENABLE_HX711_THRUST_SENSOR = false;  // Load cell removed: thrust is read on a digital scale and typed in the PC app.
+                                                    // true brings it back, see "Load cell" in section 4
 constexpr bool ENABLE_HW_ESTOP_PIN        = false;  // Set true once the emergency switch is wired to HW_ESTOP_INPUT
 
 // ============================================================
@@ -63,6 +64,10 @@ namespace HardLimits {
     constexpr float    MAX_MOSFET_TEMP_C   = 120.0f;  // Highest MOSFET shutdown temperature
     constexpr float    MAX_HEATSINK_TEMP_C = 100.0f;  // Highest heatsink shutdown temperature
     constexpr float    MAX_CURRENT_A       = 30.0f;   // Continuous rating of the EMAX BLHeli 30A ESC
+    constexpr uint16_t MIN_SWEEP_STEP_US   = 10;      // Profile C: smallest distance between two steps
+    constexpr uint16_t MAX_SWEEP_STEP_US   = 500;     // Profile C: largest distance between two steps
+    constexpr uint16_t MIN_SWEEP_HOLD_MS   = 2000;    // Profile C: shorter steps do not settle
+    constexpr uint16_t MAX_SWEEP_HOLD_MS   = 60000;   // Profile C: longest time at one step
 }
 
 // ============================================================
@@ -76,32 +81,36 @@ constexpr uint16_t ADC_MAX_COUNT = 1023;  // Highest number of the 10-bit conver
 // 1.0 = no smoothing, smaller = smoother but slower. Sampled every 20 ms, 0.25 settles with a
 // time constant of about 70 ms and 0.20 with about 90 ms. Must be above 0 and at most 1.
 
-// ---------------- Battery voltage ----------------
+// ---------------- Supply voltage ----------------
+// Power path: AC mains -> 48 V supply -> 12 V Buck converter -> Vbus -> ESC. Only the 12 V side is
+// measured. Never connect the 48 V side to this divider, it would destroy the Uno.
 // Vbus --- rTop ---+--- rBottom --- GND      Vbus = Vpin * (rTop + rBottom) / rBottom
 //                  |
 //               VOLTAGE_ADC
 struct VoltageDividerParams {
     uint8_t pin;          // Analog input
-    float rTopOhms;       // Resistor from the battery to the pin
+    float rTopOhms;       // Resistor from Vbus to the pin
     float rBottomOhms;    // Resistor from the pin to GND
     float filterAlpha;    // Smoothing, see above
-    float minValidVolts;  // Below: VOLTAGE_RANGE fault (battery off, empty, or wire broken)
-    float maxValidVolts;  // Above: VOLTAGE_RANGE fault (overvoltage or wiring error)
+    float minValidVolts;  // Below: VOLTAGE_RANGE fault (power off, Buck overloaded, or wire broken)
+    float maxValidVolts;  // Above: VOLTAGE_RANGE fault (Buck set too high, or wiring error)
 };
 
-// 30k / 10k divides by 4, so the pin reaches its 5 V at 20 V. The 30k are two 15k in series.
-// Limits for a 3S LiPo: 9.0 V = 3.0 V per cell, full = 12.6 V.
+// 15k / 10k divides by 2.5, so the pin reaches its 5 V at 12.5 V. That is the highest voltage this
+// divider can show. Set the Buck to 12.0 V, and measure the 5V pin of the Uno: with less than
+// 4.84 V there, 12.0 V already reads above 12.4 V and ARM is blocked. If you enter less than
+// 4.97 in ADC_VREF_VOLTS, set maxValidVolts to 2.48 * ADC_VREF_VOLTS (the build stops otherwise).
 //
-// If START is blocked by VOLTAGE_RANGE, do not widen the limits. Compare the reading with a
-// multimeter: a wrong reading means that the resistors here do not match the real ones.
-// The old 15k / 10k pair stops at 12.5 V and cannot measure a full 3S LiPo.
+// If ARM is blocked by VOLTAGE_RANGE, do not widen the limits. Compare the reading with a
+// multimeter, then correct the Buck voltage, or use 30k / 10k (20 V ceiling) as the divider.
+// minValidVolts must stay above 0: it is what stops the test when the power is cut.
 constexpr VoltageDividerParams VOLTAGE_DIVIDER = {
     Pins::VOLTAGE_ADC,  // pin
-    30000.0f,           // rTopOhms: enter the measured value
+    15000.0f,           // rTopOhms: enter the measured value
     10000.0f,           // rBottomOhms: enter the measured value
     0.25f,              // filterAlpha
     9.0f,               // minValidVolts [PC APP]
-    13.0f               // maxValidVolts [PC APP]
+    12.4f               // maxValidVolts [PC APP], just below the 12.5 V ceiling
 };
 
 // ---------------- Current ----------------
@@ -171,8 +180,10 @@ constexpr NtcParams NTC_HEATSINK = {
 };
 
 // ---------------- Load cell (not installed) ----------------
-// Kept for later. To use it again, set ENABLE_HX711_THRUST_SENSOR = true here and
-// LOAD_CELL_ENABLED = True in gui/simulator.py, and calibrate scaleFactor.
+// Kept for later. To use it again:
+//   1. set ENABLE_HX711_THRUST_SENSOR = true and calibrate scaleFactor below
+//   2. in the PC app choose "Load cell + HX711" as Thrust measurement (Test Config page)
+// Nothing else changes: all profiles, reports and exports work with both methods.
 struct Hx711Params {
     uint8_t doutPin;          // Data pin
     uint8_t sckPin;           // Clock pin
@@ -192,10 +203,11 @@ constexpr Hx711Params HX711_THRUST = {
 // ============================================================
 // 5. ESC Signal & Arming Sequence
 // ============================================================
-// Every START first runs three timed steps, so the ESC accepts throttle [PC APP: the times]:
+// ARM runs three timed steps once, so the ESC accepts throttle [PC APP: the times]:
 //   step 1: neutral        5 s
 //   step 2: zero throttle  0.5 s
-//   step 3: neutral        1 s    -> then the ramp starts
+//   step 3: neutral        1 s    -> then the bench is armed
+// It stays armed for any number of tests. A fault, STOP, DISARM, a lost PC or a reset ends that.
 // Steps 1 and 3 use neutralPulseUs of the active configuration on purpose. A fixed 1500 us
 // would be about half throttle on an ESC that is set to forward-only.
 struct EscParams {
@@ -234,10 +246,17 @@ constexpr RuntimeTestConfig DEFAULT_TEST_CONFIG = {
     80.0f,                    // maxMosfetTempC: shutdown. Do not rely on a thermal protection inside the ESC
     70.0f,                    // maxHeatsinkTempC: shutdown
     15.0f,                    // maxCurrentA: shutdown, in either current direction
-    ThrustMode::DIGITAL_SCALE, // thrustMode: use HX711 only together with ENABLE_HX711_THRUST_SENSOR
+    ENABLE_HX711_THRUST_SENSOR ? ThrustMode::HX711 : ThrustMode::DIGITAL_SCALE, // thrustMode
     1850,                     // endurancePulseUs: Profile A, PWM of the long hold
     30000,                    // enduranceDurationMs: Profile A, 30 s
-    1650                      // recoveryPulseUs: Profile B, keeps turning slowly. 1500 = stop during recovery
+    1650,                     // recoveryPulseUs: Profile B, keeps turning slowly. 1500 = stop during recovery
+    {                         // sweep: Profile C
+        1600,                 //   startPulseUs: first step
+        1900,                 //   endPulseUs: last step
+        50,                   //   stepUs: 1600, 1650, ... 1900 = 7 steps
+        10000,                //   holdDurationMs: 10 s per step, enough to read a scale
+        false                 //   includeReverse: true adds 1400 ... 1100
+    }
 };
 
 // Checks a configuration against section 3. Used for every CFG command and for the defaults.
@@ -250,17 +269,39 @@ constexpr bool isWithinHardLimits(const RuntimeTestConfig& cfg) {
            cfg.maxCurrentA > 0.0f && cfg.maxCurrentA <= HardLimits::MAX_CURRENT_A;
 }
 
-// Checks that the PWM values fit together: min < neutral < max, both profile values in between
+// Checked for every CFG command. The values of the single profiles are not part of it.
 constexpr bool hasValidPwmOrder(const RuntimeTestConfig& cfg) {
-    return cfg.minPulseUs < cfg.neutralPulseUs &&
-           cfg.neutralPulseUs < cfg.maxPulseUs &&
-           cfg.endurancePulseUs > cfg.neutralPulseUs && cfg.endurancePulseUs <= cfg.maxPulseUs &&
-           cfg.recoveryPulseUs >= cfg.neutralPulseUs && cfg.recoveryPulseUs < cfg.maxPulseUs;
+    return cfg.minPulseUs < cfg.neutralPulseUs && cfg.neutralPulseUs < cfg.maxPulseUs;
+}
+
+// Checked for every SWEEP command
+constexpr bool isWithinHardLimits(const SweepConfig& sweep) {
+    return sweep.stepUs >= HardLimits::MIN_SWEEP_STEP_US && sweep.stepUs <= HardLimits::MAX_SWEEP_STEP_US &&
+           sweep.holdDurationMs >= HardLimits::MIN_SWEEP_HOLD_MS &&
+           sweep.holdDurationMs <= HardLimits::MAX_SWEEP_HOLD_MS;
+}
+
+// Checked at START, only for the profile that is about to run. A wrong value of another profile
+// therefore never blocks a test, and it can never reach the ESC either.
+constexpr bool isProfileValid(TestProfileId profile, const RuntimeTestConfig& cfg) {
+    return profile == TestProfileId::PROFILE_A_ENDURANCE
+               ? cfg.endurancePulseUs > cfg.neutralPulseUs && cfg.endurancePulseUs <= cfg.maxPulseUs
+         : profile == TestProfileId::PROFILE_B_REPEATABILITY
+               ? cfg.recoveryPulseUs >= cfg.neutralPulseUs && cfg.recoveryPulseUs < cfg.maxPulseUs
+               : cfg.sweep.startPulseUs > cfg.neutralPulseUs &&
+                 cfg.sweep.startPulseUs <= cfg.sweep.endPulseUs && cfg.sweep.endPulseUs <= cfg.maxPulseUs &&
+                 (!cfg.sweep.includeReverse ||
+                  cfg.sweep.endPulseUs - cfg.neutralPulseUs <= cfg.neutralPulseUs - cfg.minPulseUs);
 }
 
 // Stop the build when a value above does not make sense
 static_assert(isWithinHardLimits(DEFAULT_TEST_CONFIG), "DEFAULT_TEST_CONFIG exceeds HardLimits");
 static_assert(hasValidPwmOrder(DEFAULT_TEST_CONFIG), "DEFAULT_TEST_CONFIG: PWM values in the wrong order");
+static_assert(isWithinHardLimits(DEFAULT_TEST_CONFIG.sweep), "DEFAULT_TEST_CONFIG: sweep exceeds HardLimits");
+static_assert(isProfileValid(TestProfileId::PROFILE_A_ENDURANCE, DEFAULT_TEST_CONFIG) &&
+              isProfileValid(TestProfileId::PROFILE_B_REPEATABILITY, DEFAULT_TEST_CONFIG) &&
+              isProfileValid(TestProfileId::PROFILE_C_PERFORMANCE, DEFAULT_TEST_CONFIG),
+              "DEFAULT_TEST_CONFIG: a profile value is outside its range");
 static_assert(VOLTAGE_DIVIDER.filterAlpha > 0.0f && VOLTAGE_DIVIDER.filterAlpha <= 1.0f &&
               VOLTAGE_DIVIDER.minValidVolts > 0.0f &&
               VOLTAGE_DIVIDER.minValidVolts < VOLTAGE_DIVIDER.maxValidVolts,
@@ -269,6 +310,9 @@ static_assert(VOLTAGE_DIVIDER.maxValidVolts <
               ADC_VREF_VOLTS * (VOLTAGE_DIVIDER.rTopOhms + VOLTAGE_DIVIDER.rBottomOhms) / VOLTAGE_DIVIDER.rBottomOhms,
               "VOLTAGE_DIVIDER: maxValidVolts is higher than this divider can measure");
 
+// Profile C with reverse steps: rest at neutral before the direction changes [PC APP]
+constexpr uint16_t SWEEP_PAUSE_MS = 3000;
+
 // ============================================================
 // 7. System Timing
 // ============================================================
@@ -276,8 +320,8 @@ constexpr uint32_t SERIAL_BAUD_RATE     = 115200;  // USB serial speed [PC APP]
 constexpr uint32_t SENSOR_POLL_MS       = 20;      // Sensors are read 50 times per second
 constexpr uint32_t CONTROL_TICK_MS      = 20;      // Safety checks and ramp run 50 times per second
 constexpr uint32_t TELEMETRY_PERIOD_MS  = 100;     // 10 telemetry lines per second to the PC
-constexpr uint32_t COMM_TIMEOUT_MS      = 1500;    // No command from the PC for this long while the motor is active:
-                                                   // back to neutral. The app sends one every 400 ms [PC APP]
+constexpr uint32_t COMM_TIMEOUT_MS      = 1500;    // No command from the PC for this long while armed: back to
+                                                   // neutral and disarmed. The app sends one every 400 ms [PC APP]
 
 } // namespace Config
 } // namespace TestBench

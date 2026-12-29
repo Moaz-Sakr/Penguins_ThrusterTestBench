@@ -19,7 +19,7 @@ class IVoltageSensor {
 public:
     virtual bool begin() = 0;
     virtual void update() = 0;
-    virtual SensorReading readVolts() const = 0;  // Battery voltage
+    virtual SensorReading readVolts() const = 0;  // Output of the Buck converter
 
 protected:
     ~IVoltageSensor() = default;

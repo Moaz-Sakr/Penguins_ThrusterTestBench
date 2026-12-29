@@ -11,6 +11,7 @@ import serial
 from PySide6.QtCore import QThread, Signal
 from serial.tools import list_ports
 
+import messages
 from protocol import BAUD_RATE, HEARTBEAT_PERIOD_S, PROTOCOL_VERSION, Ack, Event, parse_line
 
 READ_TIMEOUT_S = 0.02  # Also the longest time a STOP waits for the loop
@@ -67,7 +68,7 @@ class LinkWorker(QThread):
         self._stop_wanted = False
         self._next_stop = 0.0
         self._quit = threading.Event()
-        self._stop_motor_on_quit = False
+        self._last_command = ""
         self._ui_alive = time.monotonic()
         self._is_ready = False
 
@@ -89,9 +90,9 @@ class LinkWorker(QThread):
         """Tells the worker that the window is still responding."""
         self._ui_alive = time.monotonic()
 
-    def shut_down(self, stop_motor: bool) -> None:
-        """Ends the thread. stop_motor sends a last STOP before the port is closed."""
-        self._stop_motor_on_quit = stop_motor
+    def shut_down(self, last_command: str) -> None:
+        """Ends the thread. last_command, STOP or DISARM, is sent before the port is closed."""
+        self._last_command = last_command
         self._quit.set()
 
     # ---------------------------------------------------------------- Worker thread
@@ -105,12 +106,12 @@ class LinkWorker(QThread):
         except LinkError as error:
             reason = str(error)
         except (serial.SerialException, OSError, ValueError) as error:
-            reason = f"Connection lost: {error}."
+            reason = messages.link_lost(error)
         finally:
             if port is not None:
                 try:
-                    if self._stop_motor_on_quit:
-                        port.write(b"\nSTOP\n")
+                    if self._last_command:
+                        port.write(f"\n{self._last_command}\n".encode("ascii"))
                         port.flush()
                     port.close()
                 except (serial.SerialException, OSError):
@@ -121,10 +122,7 @@ class LinkWorker(QThread):
         try:
             return self._open_port()
         except (serial.SerialException, OSError, ValueError) as error:
-            raise LinkError(
-                f"The port could not be opened. Check the cable, and close the Arduino IDE or any "
-                f"serial monitor that uses it. ({error})"
-            ) from error
+            raise LinkError(messages.port_not_available(error)) from error
 
     def _communicate(self, port) -> None:
         """Loop until quit: read lines, then STOP, handshake, heartbeat and queued commands, in that order."""
@@ -162,7 +160,9 @@ class LinkWorker(QThread):
                     self._write(port, "PING")
                     next_ping = now + PING_RETRY_S
                 elif now - opened > HANDSHAKE_TIMEOUT_S:
-                    raise LinkError("No reply to PING. Check the port and that the firmware is flashed.")
+                    raise LinkError(
+                        messages.message("NO REPLY", f"no answer to PING in {HANDSHAKE_TIMEOUT_S:.0f} s", "Check port, flash firmware.")
+                    )
                 continue
 
             if now >= next_heartbeat and now - self._ui_alive < UI_TIMEOUT_S:
@@ -180,8 +180,11 @@ class LinkWorker(QThread):
         elif ack.command == "PING" and not self._is_ready:
             if ack.info != PROTOCOL_VERSION:
                 raise LinkError(
-                    f"The controller speaks protocol {ack.info or 'unknown'}, "
-                    f"this app needs {PROTOCOL_VERSION}. Flash the current firmware."
+                    messages.message(
+                        "VERSION MISMATCH",
+                        f"controller {ack.info or 'unknown'}, app {PROTOCOL_VERSION}",
+                        f"Flash firmware {PROTOCOL_VERSION}.",
+                    )
                 )
             self._is_ready = True
             self.ready.emit()

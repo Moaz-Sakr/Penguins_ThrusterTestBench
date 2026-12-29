@@ -49,7 +49,7 @@ public:
         heatsinkTemp_.begin();
         thrust_.begin();
         esc_.begin(cfg_.neutralPulseUs);
-        engine_.resetToIdle(cfg_);
+        engine_.resetToDisarmed(cfg_);
         safety_.begin();
 
         const uint32_t now = millis();
@@ -83,7 +83,7 @@ public:
     // docs/SERIAL_PROTOCOL.md.
     void onPing() override {
         safety_.feedHeartbeat(millis());
-        proto_.sendAck(F("PING"), F("v1.2"));
+        proto_.sendAck(F("PING"), F("v1.3"));
     }
 
     void onHeartbeat() override {
@@ -96,9 +96,50 @@ public:
             proto_.sendError(F("CFG"), F("BUSY"));
             return;
         }
+        // The ESC was armed at the old neutral, so a new one needs a new ARM
+        const bool neutralChanged = newCfg.neutralPulseUs != cfg_.neutralPulseUs;
+        const SweepConfig sweep = cfg_.sweep;
         cfg_ = newCfg;
-        engine_.holdNeutral(cfg_); // Neutral may have changed
+        cfg_.sweep = sweep;
+        if (neutralChanged) {
+            engine_.disarm(cfg_);
+        }
+        engine_.holdNeutral(cfg_);
         proto_.sendAck(F("CFG"));
+    }
+
+    void onConfigureSweep(const SweepConfig& newSweep) override {
+        safety_.feedHeartbeat(millis());
+        if (engine_.isActivelyRunning()) {
+            proto_.sendError(F("SWEEP"), F("BUSY"));
+            return;
+        }
+        cfg_.sweep = newSweep;
+        proto_.sendAck(F("SWEEP"));
+    }
+
+    // Runs the ESC arming sequence once. START and MANUAL are refused until it has finished.
+    void onArm() override {
+        safety_.feedHeartbeat(millis());
+        if (tarePending_) {
+            proto_.sendError(F("ARM"), F("BUSY"));
+            return;
+        }
+        if (!passesPreCheck(F("ARM"))) {
+            return;
+        }
+        if (engine_.arm(cfg_, millis())) {
+            proto_.sendAck(F("ARM"));
+        } else {
+            proto_.sendError(F("ARM"), F("INVALID_STATE"));
+        }
+    }
+
+    // Always accepted, in every state. Ends a running test or manual mode at once.
+    void onDisarm() override {
+        safety_.feedHeartbeat(millis());
+        engine_.disarm(cfg_);
+        proto_.sendAck(F("DISARM"));
     }
 
     void onStartProfile(TestProfileId profile) override {
@@ -108,6 +149,14 @@ public:
             return;
         }
         if (!passesPreCheck(F("START"))) {
+            return;
+        }
+        if (!engine_.isArmedOrArming()) {
+            proto_.sendError(F("START"), F("NOT_ARMED"));
+            return;
+        }
+        if (!Config::isProfileValid(profile, cfg_)) {
+            proto_.sendError(F("START"), F("INVALID_PROFILE_CFG"));
             return;
         }
         if (engine_.startProfile(profile, cfg_, millis())) {
@@ -127,6 +176,10 @@ public:
         }
         if (tarePending_ || state == SystemState::ARMING || state == SystemState::RUNNING) {
             proto_.sendError(F("MANUAL"), F("BUSY"));
+            return;
+        }
+        if (!engine_.isArmedOrArming()) {
+            proto_.sendError(F("MANUAL"), F("NOT_ARMED"));
             return;
         }
         // Rejected rather than clamped: clamping would turn MANUAL,0 into full reverse
@@ -179,7 +232,7 @@ public:
     void onReset() override {
         safety_.feedHeartbeat(millis());
         if (safety_.resetFaults()) {
-            engine_.resetToIdle(cfg_);
+            engine_.resetToDisarmed(cfg_);
             lastFaultMask_ = Fault::NONE;
             proto_.sendAck(F("RESET"));
         } else {
@@ -204,7 +257,7 @@ private:
     void runControlTick(uint32_t now) {
         const uint16_t faults = safety_.evaluate(
             now,
-            engine_.isActivelyRunning(),
+            engine_.isArmedOrArming(),
             cfg_,
             voltage_.readVolts(),
             current_.readAmps(),

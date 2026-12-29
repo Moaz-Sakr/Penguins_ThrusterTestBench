@@ -1,9 +1,10 @@
-"""Loads recorded runs, compares the two full-power holds and writes the report files. No Qt here."""
+"""Loads recorded runs, evaluates holds and sweep steps, and writes the report files. No Qt here."""
 
 from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import shutil
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from protocol import Stage, ThrustMode
+from protocol import VOLTAGE_CEILING_V, Stage, ThrustMode
 
 NUMERIC_COLUMNS = (
     "timestamp_ms",
@@ -25,9 +26,15 @@ NUMERIC_COLUMNS = (
 )
 EDGE_WINDOW_S = 1.0  # Averaging window at the start and end of a hold
 MIN_POWER_W = 5.0  # Below this the current sensor noise dominates and g/W means nothing
+SETTLE_S = 1.0  # Start of a sweep step that is left out: motor and filters are still moving
 
 # Scale readings entered after the run. They take precedence over readings in the rows.
 HOLD_THRUST_KEYS = {Stage.HOLD_1: "hold1_thrust_g", Stage.HOLD_2: "hold2_thrust_g"}
+
+
+def step_thrust_key(pwm_us: int) -> str:
+    """The same for a step of Profile C."""
+    return f"step_{pwm_us}_thrust_g"
 
 
 def efficiency(grams: float | None, power_w: float | None) -> float:
@@ -65,12 +72,43 @@ class Run:
     def has_load_cell(self) -> bool:
         return self.metadata.get("thrust_mode") == ThrustMode.HX711.name
 
-    def entered_thrust(self, stage: Stage) -> float | None:
-        """The scale reading entered for this hold after the run, if there is one."""
+    @property
+    def is_sweep(self) -> bool:
+        """Profile C. Recognized by its rows, so an aborted run without a step counts as well."""
+        return bool(np.isin(self.stage, (Stage.SWEEP_RAMP, Stage.SWEEP_HOLD, Stage.SWEEP_PAUSE)).any())
+
+    @property
+    def is_completed(self) -> bool:
+        return self.metadata.get("result") == "completed"
+
+    @property
+    def neutral_us(self) -> int:
+        return int(self.number("neutral_us") or 1500)
+
+    @property
+    def idle_voltage_v(self) -> float:
+        """Bus voltage without load: measured right before START. Logs up to v1.2 have it in their arming rows."""
+        stored = self.number("idle_voltage_v")
+        if stored is not None:
+            return stored
+        started = np.flatnonzero(self.stage != Stage.NONE)
+        return _mean(self.columns["voltage_v"][: started[0]]) if started.size else float("nan")
+
+    @property
+    def idle_voltage_clipped(self) -> bool:
+        """The idle voltage sits at the ceiling of the divider, so the real one and the sag are larger."""
+        return abs(self.idle_voltage_v - VOLTAGE_CEILING_V) < 0.02
+
+    def number(self, key: str) -> float | None:
+        """A metadata entry as a number, None if it is missing or not one."""
         try:
-            return float(self.metadata[HOLD_THRUST_KEYS[stage]])
+            return float(self.metadata[key])
         except (KeyError, ValueError):
             return None
+
+    def entered_thrust(self, stage: Stage) -> float | None:
+        """The scale reading entered for this hold after the run, if there is one."""
+        return self.number(HOLD_THRUST_KEYS[stage])
 
     def recorded_thrust(self, stage: Stage) -> np.ndarray:
         """Readings in the data rows of this stage."""
@@ -81,6 +119,32 @@ class Run:
         """Start and end of a stage in seconds, None if the run never reached it."""
         inside = self.time_s[self.stage == stage]
         return (float(inside[0]), float(inside[-1])) if inside.size else None
+
+    def hold_spans(self) -> list[tuple[float, float]]:
+        """Start and end of every hold or sweep step, for the shading in the charts."""
+        holding = np.isin(self.stage, (Stage.HOLD_1, Stage.HOLD_2, Stage.SWEEP_HOLD))
+        # The PWM separates two sweep steps whose short ramp is missing in the rows
+        level = np.where(holding, self.columns["pwm_us"], 0.0)
+        edges = np.flatnonzero(np.diff(level, prepend=0.0, append=0.0))
+        time_s = self.time_s
+        return [
+            (float(time_s[first]), float(time_s[last - 1]))
+            for first, last in zip(edges, edges[1:])
+            if level[first]
+        ]
+
+
+_metadata_cache: dict[Path, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
+def cached_metadata(path: Path) -> dict[str, str]:
+    """read_metadata() for the lists of runs. Reads a file again only after it has changed."""
+    info = path.stat()
+    version = (info.st_mtime_ns, info.st_size)
+    known = _metadata_cache.get(path)
+    if known is None or known[0] != version:
+        known = _metadata_cache[path] = (version, read_metadata(path))
+    return known[1]
 
 
 def read_metadata(path: Path) -> dict[str, str]:
@@ -126,8 +190,10 @@ def _parse_stage(value: str) -> Stage:
 class HoldStats:
     """Figures of one full-power hold. NaN where there is nothing to calculate from."""
 
+    pwm_us: float
     duration_s: float
     avg_voltage_v: float
+    voltage_sag_v: float  # Idle voltage minus the average of the hold
     avg_power_w: float
     avg_current_a: float
     peak_current_a: float
@@ -183,9 +249,12 @@ def hold_stats(run: Run, stage: Stage) -> HoldStats | None:
         )
 
     mosfet = data["mosfet_c"][~np.isnan(data["mosfet_c"])]
+    avg_voltage = _mean(data["voltage_v"])
     return HoldStats(
+        pwm_us=float(np.median(data["pwm_us"])),
         duration_s=duration,
-        avg_voltage_v=_mean(data["voltage_v"]),
+        avg_voltage_v=avg_voltage,
+        voltage_sag_v=run.idle_voltage_v - avg_voltage,
         avg_power_w=avg_power,
         avg_current_a=_mean(data["current_a"]),
         peak_current_a=_max(np.abs(data["current_a"])),
@@ -233,6 +302,7 @@ class Comparison:
             ("Max MOSFET temp", "max_mosfet_c", "\u00b0C", 1),
             ("MOSFET rise (\u0394T) during hold", "mosfet_rise_c", "\u00b0C", 1),
             ("Avg voltage", "avg_voltage_v", "V", 2),
+            ("Voltage sag from idle", "voltage_sag_v", "V", 2),
         )
         rows = []
         for metric, name, unit, decimals in layout:
@@ -241,23 +311,23 @@ class Comparison:
             if name == "thrust_drop_pct" and np.isnan(first) and np.isnan(second):
                 continue  # Needs a load cell, or two scale readings in one hold
             if self.hold2 is None:
-                rows.append(ComparisonRow(metric, _format(first, unit, decimals), "", ""))
+                rows.append(ComparisonRow(metric, format_value(first, unit, decimals), "", ""))
                 continue
             rows.append(
                 ComparisonRow(
                     metric,
-                    _format(first, unit, decimals),
-                    _format(second, unit, decimals),
-                    _format(second - first, unit, decimals, signed=True),
+                    format_value(first, unit, decimals),
+                    format_value(second, unit, decimals),
+                    format_value(second - first, unit, decimals, signed=True),
                 )
             )
             if name == "avg_thrust_g":
-                drop = _format(self.thrust_drop_pct, "%", 1)
+                drop = format_value(self.thrust_drop_pct, "%", 1)
                 rows.append(ComparisonRow("Thrust drop from Hold 1", "reference", drop, ""))
         return rows
 
 
-def _format(value: float, unit: str, decimals: int, signed: bool = False) -> str:
+def format_value(value: float, unit: str, decimals: int, signed: bool = False) -> str:
     """Value with unit, "n/a" for NaN."""
     if np.isnan(value):
         return "n/a"
@@ -271,17 +341,69 @@ def compare_holds(run: Run) -> Comparison | None:
     return Comparison(hold1, hold_stats(run, Stage.HOLD_2)) if hold1 else None
 
 
+# ---------------------------------------------------------------- Performance sweep (Profile C)
+@dataclass(frozen=True)
+class SweepStep:
+    """Averages of one PWM step after it has settled. NaN where there is nothing to calculate from."""
+
+    pwm_us: int
+    voltage_v: float
+    voltage_sag_v: float
+    current_a: float
+    power_w: float
+    thrust_g: float  # Reverse thrust is negative
+    efficiency_g_per_w: float
+    readings: int  # Scale readings behind thrust_g, 0 with a load cell
+    entered: bool  # The reading was entered or corrected after the run
+
+
+def sweep_steps(run: Run) -> list[SweepStep]:
+    """Every step the run reached, in the order they ran."""
+    pwm = run.columns["pwm_us"]
+    holding = run.stage == Stage.SWEEP_HOLD
+    return [_sweep_step(run, int(value), holding & (pwm == value)) for value in dict.fromkeys(pwm[holding])]
+
+
+def _sweep_step(run: Run, pwm_us: int, inside: np.ndarray) -> SweepStep:
+    time_s = run.time_s[inside]
+    settle_s = min(SETTLE_S, (time_s[-1] - time_s[0]) / 4)
+    settled = time_s >= time_s[0] + settle_s
+    data = {name: values[inside] for name, values in run.columns.items()}
+    voltage, power = _mean(data["voltage_v"][settled]), _mean(data["power_w"][settled])
+
+    entered = None if run.has_load_cell else run.number(step_thrust_key(pwm_us))
+    readings = 0
+    if run.has_load_cell:
+        thrust = _mean(data["thrust_g"][settled])
+    else:
+        recorded = data["thrust_g"][~np.isnan(data["thrust_g"])]
+        readings = int(recorded.size)
+        thrust = _mean(recorded) if entered is None else entered
+        # A scale shows no direction, so the side of neutral decides the sign
+        thrust = math.copysign(thrust, pwm_us - run.neutral_us)
+    return SweepStep(
+        pwm_us=pwm_us,
+        voltage_v=voltage,
+        voltage_sag_v=run.idle_voltage_v - voltage,
+        current_a=_mean(data["current_a"][settled]),
+        power_w=power,
+        thrust_g=thrust,
+        efficiency_g_per_w=efficiency(None if np.isnan(thrust) else thrust, power),
+        readings=readings,
+        entered=entered is not None,
+    )
+
+
 # ---------------------------------------------------------------- Readings entered after the run
-def save_hold_readings(path: Path, readings: dict[Stage, float | None]) -> None:
-    """Stores or removes (None) the entered reading of each given hold.
+def save_readings(path: Path, readings: dict[str, float | None]) -> None:
+    """Stores or removes (None) entered readings, given by HOLD_THRUST_KEYS or step_thrust_key().
 
     Only the metadata lines change, the recorded rows stay as they are. The file is replaced
     in one step, so it cannot be left half-written.
     """
-    keys = {HOLD_THRUST_KEYS[stage]: value for stage, value in readings.items()}
     lines = path.read_bytes().decode("utf-8-sig", errors="replace").splitlines()
-    kept = [line for line in lines if line[1:].partition(":")[0].strip() not in keys or line[:1] != "#"]
-    kept += [f"# {key}: {value:.1f}" for key, value in keys.items() if value is not None]
+    kept = [line for line in lines if line[1:].partition(":")[0].strip() not in readings or line[:1] != "#"]
+    kept += [f"# {key}: {value:.1f}" for key, value in readings.items() if value is not None]
     temporary = path.with_suffix(".tmp")
     temporary.write_bytes(("\r\n".join(kept) + "\r\n").encode("utf-8"))
     try:
@@ -321,12 +443,15 @@ def _summary(run: Run) -> str:
         f"Result     {meta.get('result', 'unknown')}",
         f"Temp. stop {meta.get('temperature_shutdown', 'unknown')}",
         f"Duration   {run.duration_s:.1f} s",
-        f"Peaks      {_format(_max(run.columns['mosfet_c']), 'C', 1)} MOSFET, "
-        f"{_format(_max(run.columns['heatsink_c']), 'C', 1)} heatsink, "
-        f"{_format(_max(np.abs(run.columns['current_a'])), 'A', 2)}, "
-        f"{_format(_max(run.columns['power_w']), 'W', 1)}",
+        f"Peaks      {format_value(_max(run.columns['mosfet_c']), 'C', 1)} MOSFET, "
+        f"{format_value(_max(run.columns['heatsink_c']), 'C', 1)} heatsink, "
+        f"{format_value(_max(np.abs(run.columns['current_a'])), 'A', 2)}, "
+        f"{format_value(_max(run.columns['power_w']), 'W', 1)}",
+        f"Idle V     {format_value(run.idle_voltage_v, 'V', 2)} before START",
         "",
     ]
+    if run.is_sweep:
+        return "\n".join(lines + _sweep_summary(run)) + "\n"
     comparison = compare_holds(run)
     if comparison is None:
         lines.append("No hold to evaluate: the run ended before full power was reached.")
@@ -340,4 +465,33 @@ def _summary(run: Run) -> str:
         entered = [stage.name for stage in HOLD_THRUST_KEYS if run.entered_thrust(stage) is not None]
         if entered:
             lines += ["", f"Thrust entered after the run: {', '.join(entered)}"]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines + _sag_note(run)) + "\n"
+
+
+def _sweep_summary(run: Run) -> list[str]:
+    steps = sweep_steps(run)
+    if not steps:
+        return ["No step to evaluate: the run ended before the first one."]
+    lines = [f"{'PWM':>9}{'Voltage':>10}{'Current':>10}{'Power':>10}{'Thrust':>12}{'g/W':>8}"]
+    for step in steps:
+        thrust = format_value(step.thrust_g, "g", 1)
+        gain = format_value(step.efficiency_g_per_w, "", 2).strip()
+        lines.append(
+            f"{step.pwm_us:>6} us{format_value(step.voltage_v, 'V', 2):>10}{format_value(step.current_a, 'A', 2):>10}"
+            f"{format_value(step.power_w, 'W', 1):>10}{thrust:>12}{gain:>8}"
+        )
+    worst = max(steps, key=lambda step: -math.inf if np.isnan(step.voltage_sag_v) else step.voltage_sag_v)
+    lines += ["", f"Largest voltage sag from idle: {format_value(worst.voltage_sag_v, 'V', 2)} at {worst.pwm_us} us"]
+    missing = [str(step.pwm_us) for step in steps if np.isnan(step.thrust_g)]
+    if missing:
+        lines.append(f"Steps without a thrust reading: {', '.join(missing)}")
+    entered = [str(step.pwm_us) for step in steps if step.entered]
+    if entered:
+        lines.append(f"Thrust entered after the run: {', '.join(entered)}")
+    return lines + _sag_note(run)
+
+
+def _sag_note(run: Run) -> list[str]:
+    if not run.idle_voltage_clipped:
+        return []
+    return ["", f"The idle voltage is at the {VOLTAGE_CEILING_V:.1f} V ceiling of the divider, so the real sag is larger."]

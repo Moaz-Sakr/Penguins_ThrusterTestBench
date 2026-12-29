@@ -21,23 +21,29 @@ Wiring reference for the Arduino Uno controller. All pins and values come from `
 Leave **D0/D1** free (USB serial). **D10** has no `analogWrite()`, because the Servo library uses Timer1.
 
 HX711: `ENABLE_HX711_THRUST_SENSOR = false`. Thrust is read on a digital scale and typed into the app. Leave D4 and D5 open.
+To use a load cell later: wire it, set the flag to `true`, calibrate `scaleFactor` with a known mass, flash, and choose `Load cell + HX711` in `Test Config`. All profiles, reports and exports work with both methods.
+
+**D3** (`INT1`) is free. It is the pin for an RPM sensor, which is not implemented yet.
 
 ## 2. Wiring Diagram
 
 ```text
 POWER PATH (thick wires)
+
+ AC MAINS --[48 V supply]--[BUCK 48 V -> 12 V]--> 12 V (+) and (-)
+
                                                                    +-------+
- BAT (+) --[FUSE]--[EMERGENCY CUTOFF]--+-- IP+ [ACS712-30A] IP- ---| (+)   |
+ 12 V (+) --[FUSE]--[EMERGENCY CUTOFF]-+-- IP+ [ACS712-30A] IP- ---| (+)   |
                                        |                           |  ESC  |=== 3 wires === THRUSTER
                                       VBUS                         |       |
- BAT (-) ----------------------------------------------------------| (-)   |
+ 12 V (-) ---------------------------------------------------------| (-)   |
                                                                    +-------+
 
 
 SIGNAL PATH (thin wires)                           ARDUINO UNO
                                                  +-------------+
- VBUS --[15k]--[15k]--+--[10k]-- GND             |             |
-                      +------------------------->| A0          |
+ VBUS --[15k]--+--[10k]-- GND                    |             |
+               +-------------------------------->| A0          |
                                                  |             |
  ACS712 OUT ---+-------------------------------->| A1          |
                +--[100k]-- GND                   |             |
@@ -61,42 +67,39 @@ SIGNAL PATH (thin wires)                           ARDUINO UNO
                                                  +-------------+
 ```
 
-- **BAT:** a 3S LiPo or a 12 V power supply.
+- **48 V side:** it ends at the Buck input. Never connect it to the ESC, the divider or the Uno.
+- **Buck output:** set it to **12.0 V** with a multimeter before the ESC is connected. Some Buck converters pass their full input voltage when they fail. The firmware then stops the motor, but it cannot protect the ESC and the Uno. Prefer a converter with overvoltage protection.
+
 - **Emergency cutoff:** a switch that breaks the ESC supply itself. The software E-STOP only sends neutral and does not replace it. Because VBUS is taken after the switch, opening it also latches `VOLTAGE_RANGE`, so the motor stays locked when power returns.
 - **Fuse:** not above the rating of the wiring and connectors. The ESC is rated 30 A continuous.
 - **Resistor position:** mount the divider resistors and the 100k at the Uno end. A broken cable then pulls the pin to a value the firmware detects. A floating pin can look like a valid reading.
 
 ## 3. Voltage Divider (A0)
 
-`Vbus = Vpin x (Rtop + Rbottom) / Rbottom`. The pin must never exceed 5 V.
+`Vbus = Vpin x (Rtop + Rbottom) / Rbottom`. The pin must never exceed the 5V pin of the Uno.
 
-| Rtop (to +V) | Rbottom (to GND) | Full scale | 12.0 V gives | 12.6 V gives | 16.8 V gives | Use with |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **30k** (2 x 15k in series) | **10k** | **20.0 V** | 3.00 V | 3.15 V | 4.20 V | 12 V PSU, 3S, 4S. **The firmware expects this one** |
-| 10k | 3.3k | 20.2 V | 2.98 V | 3.13 V | 4.17 V | 12 V PSU, 3S, 4S |
-| 15k (first version) | 10k | 12.5 V | 4.80 V | **5.04 V** | **6.72 V, can destroy the Uno** | Do not use with a battery |
+| Rtop (to VBUS) | Rbottom (to GND) | Highest reading | 12.0 V gives | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **15k** | **10k** | **12.5 V** | **4.80 V** | **Installed, the firmware expects this one** |
+| 30k (2 x 15k in series) | 10k | 20.0 V | 3.00 V | Alternative with more reserve |
 
-> **Upgrade from the first version:** it had a single 15k on top and cannot measure a full 3S LiPo (12.6 V).
-> With the power off, add a second 15k in series between VBUS and the first one, then flash the firmware.
-> With the old divider this firmware reads 12.0 V as 19.2 V and blocks START.
+The firmware accepts **9.0 to 12.4 V**. Outside of it the motor stops, the bench is disarmed, and ARM is blocked.
 
-The firmware accepts **9.0 to 13.0 V** (3S LiPo: 3.0 V per cell when empty, 12.6 V when full). Outside of it the motor stops and START is blocked.
+> **This divider has little reserve above 12 V. Measure two values before the first test:**
+>
+> 1. **Buck output: 12.0 V.** Above 12.4 V ARM is blocked, and from 12.5 V on the reading does not rise any more. Both runs of 27 December 2026 show exactly 12.50 V without load, so the voltage was at or above that.
+> 2. **5V pin of the Uno: 4.84 V or more**, with USB connected. The reading rises when this voltage is lower: at 4.80 V a Buck output of 12.0 V already reads 12.5 V.
+>
+> Enter the 5V pin in `ADC_VREF_VOLTS` for exact readings. Below 4.97 V also set `maxValidVolts` to 2.48 times this value, here and in `VOLTAGE_RANGE_V` of `gui/protocol.py`.
+
 Do not widen the limits to get rid of the fault. The lower one stops the test when the power is cut, so the motor cannot start again by itself when it returns.
 
-**Using a 4S LiPo** takes three steps:
+**Changing to 30k / 10k**, if one of the two values cannot be reached:
 
-1. In `VOLTAGE_DIVIDER` (`firmware/include/TestBenchConfig.h`) set the limits, and the resistors if they differ. Keep the order, the values are matched by position:
-
-   ```cpp
-   30000.0f,   // rTopOhms     (10000.0f for the 10k / 3.3k pair)
-   10000.0f,   // rBottomOhms  (3300.0f for the 10k / 3.3k pair)
-   0.25f,      // filterAlpha
-   12.0f,      // minValidVolts: 3.0 V per cell
-   17.5f       // maxValidVolts
-   ```
-
-2. In `gui/protocol.py` set `VOLTAGE_RANGE_V = (12.0, 17.5)`. Mock mode simulates a 12 V supply and then reports `VOLTAGE_RANGE`.
-3. Flash the firmware, and rebuild the `.exe` if you use it.
+1. Power off, add a second 15k in series between VBUS and the first one.
+2. In `VOLTAGE_DIVIDER` (`firmware/include/TestBenchConfig.h`) set `rTopOhms` to `30000.0f` and `maxValidVolts` to `13.0f`.
+3. In `gui/protocol.py` set `VOLTAGE_RANGE_V = (9.0, 13.0)` and `VOLTAGE_CEILING_V = 20.0`.
+4. Flash the firmware, and rebuild the `.exe` if you use it.
 
 The build stops with an error if `maxValidVolts` is higher than the divider can measure.
 
@@ -140,34 +143,39 @@ Per sensor: `5V -- 10k -- pin -- NTC -- GND` (`ntcToGnd = true`, Beta 3950).
 
 1. **Never connect the red BEC wire (5 V) of the ESC to the Uno while USB is connected.** Two 5 V sources would feed each other and can damage the USB port. Pull the red pin out of the servo connector and insulate it. The Uno runs from USB.
 2. **Common ground is mandatory** between the Uno, all sensors and the ESC signal ground. Without it the ESC does not see valid pulses.
-3. **One connection only** between Uno GND and the power ground: the ESC signal GND wire. A second wire to BAT (-) lets motor current flow through the Uno ground.
+3. **One connection only** between Uno GND and the power ground: the ESC signal GND wire. A second wire to 12 V (-) lets motor current flow through the Uno ground.
 4. **ESC (-) first on, last off.** With (+) connected and (-) open, the motor current returns through the Uno and the USB cable.
 5. Keep the thick power and motor wires away from the sensor cables.
-6. Choose a battery or PSU that can deliver more than the current limit set in the app (15.0 A by default).
+6. The Buck converter must deliver more than the current limit set in the app (15.0 A by default). If it cannot, lower the limit below its rating. Measured so far: 8.5 A peak at 1900 us, with the voltage falling from 12.5 V or more to about 11.6 V.
 
 ## 7. Checks Before the First Power-Up
 
 Power off, multimeter:
 
-- [ ] No short between BAT (+) and (-).
-- [ ] VBUS cable unplugged at the divider: 10k from A0 to GND, 30k from A0 to the open cable terminal.
+- [ ] No short between 12 V (+) and (-).
+- [ ] VBUS cable unplugged at the divider: 10k from A0 to GND, 15k from A0 to the open cable terminal.
 - [ ] Red ESC wire not connected to the Uno.
 - [ ] E-stop contact closed when released, open when pressed.
 
-USB connected, battery or PSU off:
+Buck on, ESC and divider not connected:
 
-- [ ] Uno 5V pin measured and entered in `ADC_VREF_VOLTS`.
+- [ ] Buck output set to 12.0 V. The 48 V side touches nothing but the Buck input.
+
+USB connected, Buck off:
+
+- [ ] Uno 5V pin at 4.84 V or more, and entered in `ADC_VREF_VOLTS`.
 - [ ] A1 about 2.5 V. With thermistors: A2 and A3 about 2.5 V at 25 C.
 
-Battery or PSU on:
+Buck on, everything connected:
 
-- [ ] A0 about 3.00 V at 12.0 V, 3.15 V at 12.6 V.
+- [ ] A0 about 4.80 V at 12.0 V. `Bus voltage` in the app matches the multimeter.
 
 ## 8. Values to Confirm on This Bench
 
 | Constant | Now | Confirm |
 | :--- | :--- | :--- |
-| `rTopOhms`, `rBottomOhms` | 30000, 10000 | Second 15k installed, then the measured resistor values |
+| Buck output | 12.0 V | Multimeter, without load and at full power |
+| `rTopOhms`, `rBottomOhms` | 15000, 10000 | Measured resistor values |
 | `ADC_VREF_VOLTS` | 5.0 | Measured voltage of the Uno 5V pin |
 | `sensitivityVPerA` | 0.066 | Print on the ACS712 chip: 30A |
 | `betaCoefficient` | 3950 | Thermistor datasheet, once they are bought |

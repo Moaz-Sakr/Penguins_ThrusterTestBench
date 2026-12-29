@@ -15,7 +15,7 @@ class KpiRow(QWidget):
 
     def __init__(self, controller: BenchController) -> None:
         super().__init__()
-        self._pwm = KpiCard("PWM", "\u00b5s", highlighted=True)
+        self._pwm = KpiCard("PWM", "\u00b5s")
         self._voltage = KpiCard("Bus voltage", "V")
         self._current = KpiCard("Current", "A")
         self._mosfet = KpiCard("MOSFET", "\u00b0C")
@@ -23,7 +23,7 @@ class KpiRow(QWidget):
         self._thrust = KpiCard("Thrust", "g")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
         for card in (self._pwm, self._voltage, self._current, self._mosfet, self._heatsink, self._thrust):
             layout.addWidget(card, 1)
         self.scale = ScaleEntryCard(controller)
@@ -40,12 +40,12 @@ class KpiRow(QWidget):
         voltage = read("voltage_v")
         outside = voltage is not None and not VOLTAGE_RANGE_V[0] <= voltage <= VOLTAGE_RANGE_V[1]
         self._voltage.set_value(fixed(voltage, 2), "danger" if outside else "")
-        self._voltage.set_context("Allowed {:.1f} to {:.1f} V".format(*VOLTAGE_RANGE_V))
+        self._voltage.set_context("Range {:.1f}\u2013{:.1f} V".format(*VOLTAGE_RANGE_V))
 
         current = read("current_a")
         power = sample.power_w if sample else None
         self._current.set_value(fixed(current, 2), limit_tone(current, config.max_current_a))
-        self._current.set_context(f"{fixed(power, 1)} W, limit {config.max_current_a:.1f} A")
+        self._current.set_context(f"{fixed(power, 1)} W, max {config.max_current_a:.1f} A")
 
         for card, name, limit in (
             (self._mosfet, "mosfet_c", config.max_mosfet_c),
@@ -54,7 +54,7 @@ class KpiRow(QWidget):
             value = read(name)
             card.set_value(fixed(value, 1), limit_tone(value, limit))
             missing = sample is not None and value is None
-            card.set_context("No sensor" if missing else f"Limit {limit:.1f} \u00b0C")
+            card.set_context("No sensor" if missing else f"Max {limit:.1f} \u00b0C")
 
         uses_scale = config.thrust_mode is ThrustMode.DIGITAL_SCALE
         self.scale.setVisible(uses_scale)

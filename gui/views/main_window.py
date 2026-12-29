@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QVBoxLayout, QWidget
 
+import theme
 from controller import BenchController
+from messages import message
 from views.banner import AttentionBanner
+from views.compare import CompareView
 from views.config import ConfigView
 from views.console import ConsoleDrawer
 from views.dashboard import DashboardView
@@ -14,7 +17,12 @@ from views.header import Header
 from views.manual import ManualView
 from views.sessions import SessionsView
 from views.sidebar import Sidebar
-from views.widgets import scrollable
+from views.widgets import confirm, scrollable
+
+
+PREFERRED_SIZE = (1500, 900)
+MINIMUM_SIZE = (1160, 620)  # A 1080p laptop at 150 % scaling has 1280 x 672 left
+FRAME_HEIGHT = 40  # Title bar
 
 
 class MainWindow(QMainWindow):
@@ -24,20 +32,29 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._controller = controller
         self.setWindowTitle("Team Penguins \u2014 Thruster Bench")
-        self.setMinimumSize(1240, 760)
+        self.setWindowIcon(theme.app_icon())
+        self.setMinimumSize(*MINIMUM_SIZE)
+        self._fit_to_screen()
 
         self._sidebar = Sidebar(controller)
         self._header = Header(controller)
         self._dashboard = DashboardView(controller)
         self._sessions = SessionsView(controller)
-        self._pages = (self._dashboard, ManualView(controller), ConfigView(controller), self._sessions)
+        self._pages = (
+            self._dashboard,
+            ManualView(controller),
+            ConfigView(controller),
+            self._sessions,
+            CompareView(controller),
+        )
         self._stack = QStackedWidget()
         for page in self._pages:
-            self._stack.addWidget(page if isinstance(page, ConfigView) else scrollable(page))
+            scrolls = page is self._dashboard or isinstance(page, ManualView)  # The others scroll inside
+            self._stack.addWidget(scrollable(page) if scrolls else page)
 
         content = QVBoxLayout()
-        content.setContentsMargins(22, 16, 22, 14)
-        content.setSpacing(12)
+        content.setContentsMargins(10, 8, 10, 8)
+        content.setSpacing(8)
         content.addWidget(AttentionBanner(controller))
         content.addWidget(self._stack, 1)
         main = QVBoxLayout()
@@ -59,6 +76,11 @@ class MainWindow(QMainWindow):
         self._dashboard.execution.show_run.connect(self._open_run)
         self.show_page(0)
 
+    def _fit_to_screen(self) -> None:
+        """Preferred size, but never larger than the desktop without the taskbar."""
+        room = self.screen().availableGeometry()
+        self.resize(min(PREFERRED_SIZE[0], room.width() - 20), min(PREFERRED_SIZE[1], room.height() - FRAME_HEIGHT))
+
     def show_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
         self._sidebar.select_page(index)
@@ -77,15 +99,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         """Asks before closing while the motor is active, and stops it first."""
         if self._controller.motor_active:
-            answer = QMessageBox.question(
-                self,
-                "Motor active",
-                "The motor is active. Stop it and close the app?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+            issue = message("MOTOR ACTIVE", "closing sends STOP and disarms")
+            if not confirm(self, "Close Thruster Bench", issue, "Stop motor and close app?", "Stop and close"):
                 event.ignore()
                 return
         self._controller.disconnect_link()
+        self._sessions.finish_reports()
         event.accept()

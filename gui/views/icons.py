@@ -20,6 +20,7 @@ _PATHS = {
         '<path d="M5 2.5h7l4 4v11H5z"/><path d="M12 2.5v4h4M8 10.5h5M8 13.5h5"/>'
     ),
     "sessions": '<path d="M3 3v14h14"/><path d="M7 14v-4M11 14V6M15 14v-6"/>',
+    "compare": '<path d="M3 3v14h14"/><path d="M6 13l3.5-5 3 2.5L17 5M6 15l4-2.5 3 1 4-3.5"/>',
     "warning": '<path d="M10 3 18 16.5H2z"/><path d="M10 8v4M10 14.2v.1"/>',
     "chevron_up": '<path d="M5 12l5-5 5 5"/>',
     "chevron_down": '<path d="M5 8l5 5 5-5"/>',

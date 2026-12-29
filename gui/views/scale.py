@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QVBoxLayout
 
 import theme
 from controller import BenchController
-from views.widgets import Segmented, button, label, set_available
+from views.widgets import ElidedLabel, Segmented, button, label, set_available
 
 UNITS = (("g", 1.0, 1), ("kgf", 1000.0, 4))  # Name, grams per unit, decimals
 MAX_READING_G = 100_000.0
@@ -43,10 +43,10 @@ class ScaleEntryCard(QFrame):
         self._input.setMinimumWidth(80)
         self._input.returnPressed.connect(self._record)
         self._input.textEdited.connect(lambda: theme.restyle(self._input, invalid=False))
-        self._button = button("Record Reading", "primary")
+        self._button = button("Record", "primary")
         self._button.clicked.connect(self._record)
         self._efficiency = label("", "value")
-        self._context = label("", "muted")
+        self._context = ElidedLabel("muted")
 
         top = QHBoxLayout()
         top.addWidget(label("Manual scale", "muted"))
@@ -61,8 +61,8 @@ class ScaleEntryCard(QFrame):
         bottom.addWidget(self._efficiency)
         bottom.addWidget(self._context, 1)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 8, 14, 8)
-        layout.setSpacing(5)
+        layout.setContentsMargins(10, 5, 10, 6)
+        layout.setSpacing(3)
         layout.addLayout(top)
         layout.addLayout(entry)
         layout.addLayout(bottom)
@@ -82,7 +82,7 @@ class ScaleEntryCard(QFrame):
         grams = parse_reading(self._input.text(), self._unit.index)
         theme.restyle(self._input, invalid=grams is None)
         if grams is None:
-            self._context.setText("Enter a number, for example 1760")
+            self._context.setText("Not a number, e.g. 1760")
             return
         self._input.clear()  # An old value must not be recorded twice by accident
         self._controller.record_scale(grams)
@@ -91,16 +91,16 @@ class ScaleEntryCard(QFrame):
         """Shows the last efficiency, and where the next reading will be stored."""
         controller = self._controller
         blocker = controller.scale_blocker()
-        set_available(self._button, blocker, "Timestamps the value and attaches it to the active stage (Enter)")
+        set_available(self._button, blocker, "Saves value to active hold or step (Enter)")
         if self._input.property("invalid"):
             return
         reading = controller.last_reading
         self._efficiency.setText("-- g/W" if reading is None or math.isnan(reading.efficiency) else f"{reading.efficiency:.2f} g/W")
         if blocker:
-            self._context.setText(blocker)
+            self._context.setText(blocker.short)
         elif reading is not None and reading.step == controller.step_name:
-            self._context.setText(f"{reading.grams:.1f} g in {reading.step}" if reading.logged else f"{reading.grams:.1f} g, not logged")
+            self._context.setText(f"{reading.grams:.1f} g at {reading.step}" if reading.logged else f"{reading.grams:.1f} g, not logged")
         elif controller.logger.active:
             self._context.setText(f"Next: {controller.step_name}")
         else:
-            self._context.setText("Not logged, no run active")
+            self._context.setText("No run active")

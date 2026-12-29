@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QFrame, QHBoxLayout, QLineEd
 
 import theme
 from controller import BenchController, Level
+from protocol import ThrustMode
 from simulator import INJECTIONS
 from views import icons
 from views.widgets import button, label
@@ -32,8 +33,8 @@ class ConsoleDrawer(QFrame):
         self._toggle.toggled.connect(self._set_open)
         self._last = label("", "muted")
         self._scale = label("", "mono")
-        self._scale.setToolTip("The value to type as a scale reading in mock mode")
-        self._inject_label = label("Simulate", "muted")
+        self._scale.setToolTip("Simulated scale display, type this value as reading")
+        self._inject_label = label("Inject fault", "muted")
         self._inject = QComboBox()
         self._inject.setFixedWidth(190)
         for name, text in INJECTIONS.items():
@@ -55,7 +56,7 @@ class ConsoleDrawer(QFrame):
         self._telemetry = QCheckBox("Show telemetry and heartbeat")
         self._input = QLineEdit()
         self._input.setProperty("numeric", True)
-        self._input.setPlaceholderText("Raw command, for example PING")
+        self._input.setPlaceholderText("Raw command, e.g. PING")
         self._input.returnPressed.connect(self._send)
         send = button("Send")
         send.clicked.connect(self._send)
@@ -75,8 +76,8 @@ class ConsoleDrawer(QFrame):
         drawer.addLayout(entry)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 5, 22, 5)
-        layout.setSpacing(6)
+        layout.setContentsMargins(8, 2, 14, 3)
+        layout.setSpacing(4)
         layout.addLayout(bar)
         layout.addWidget(self._drawer)
         self._set_open(False)
@@ -98,13 +99,15 @@ class ConsoleDrawer(QFrame):
         self._scale.setVisible(mock and self._controller.uses_scale)
         self._inject_label.setVisible(mock)
         self._inject.setVisible(mock)
+        load_cell = self._inject.model().item(self._inject.findData("load_cell_off"))
+        load_cell.setEnabled(self._controller.config.thrust_mode is ThrustMode.HX711)
         if not mock and self._inject.currentIndex():
             self._inject.setCurrentIndex(0)
 
     def _show_simulated_scale(self) -> None:
         grams = self._controller.simulated_scale_g
         if grams is not None:
-            self._scale.setText(f"Simulated scale {grams:7.0f} g")
+            self._scale.setText(f"Scale {round(grams):6d} g")
 
     def _on_line(self, direction: str, line: str) -> None:
         """Adds a line. Telemetry and heartbeats are left out unless the box is checked."""

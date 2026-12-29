@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QSize, Qt
@@ -9,10 +11,12 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 
 import theme
+from analysis import SweepStep
 from protocol import Telemetry, TestConfig, ThrustMode
 from views.widgets import Card, Dot, Segmented, label
 
-AXIS_WIDTH = 50  # Fixed, so the plot does not move when the labels get longer
+AXIS_WIDTH = 46  # Fixed, so the plot does not move when the labels get longer
+REGION_ALPHA = 34
 CHANNELS = ("voltage_v", "current_a", "power_w", "mosfet_c", "heatsink_c", "thrust_g", "pwm_us")
 
 
@@ -62,7 +66,7 @@ class TimePlot(pg.PlotWidget):
 
     def add_curve(self, color: str, right: bool = False) -> pg.PlotDataItem:
         curve = pg.PlotDataItem(
-            pen=pg.mkPen(color, width=2, cosmetic=True),
+            pen=pg.mkPen(color, width=1.6, cosmetic=True),
             antialias=True,
             connect="finite",
             autoDownsample=True,
@@ -79,7 +83,7 @@ class TimePlot(pg.PlotWidget):
         """Dashed horizontal line with a label. Its value is set later."""
         line = pg.InfiniteLine(
             angle=0,
-            pen=pg.mkPen(color, width=1.4, style=Qt.PenStyle.DashLine),
+            pen=pg.mkPen(color, width=1, style=Qt.PenStyle.DashLine),
             label="",
             labelOpts={"position": 0.01, "anchors": [(0, 1), (0, 1)], "color": color},
         )
@@ -90,8 +94,8 @@ class TimePlot(pg.PlotWidget):
 
     def add_region(self) -> pg.LinearRegionItem:
         """Shaded time span, used for the holds."""
-        color = QColor(theme.PRIMARY)
-        color.setAlpha(70)
+        color = QColor(theme.REGION)
+        color.setAlpha(REGION_ALPHA)
         region = pg.LinearRegionItem(movable=False, brush=color, pen=pg.mkPen(None))
         region.setZValue(-20)
         self.addItem(region, ignoreBounds=True)
@@ -126,6 +130,16 @@ def legend_entry(text: str, color: str, is_marker: bool = False) -> QWidget:
     return entry
 
 
+def holds_entry() -> QWidget:
+    """Legend of the shaded time spans."""
+    entry = legend_entry("Hold", theme.REGION)
+    swatch = entry.layout().itemAt(0).widget()
+    swatch.setFixedSize(14, 10)
+    color = QColor(theme.REGION)
+    swatch.setStyleSheet(f"background: rgba({color.red()}, {color.green()}, {color.blue()}, 90);")
+    return entry
+
+
 def value_span(values: np.ndarray, low: float, high: float, margin: float) -> tuple[float, float]:
     """The default span, widened when the data leaves it."""
     finite = values[np.isfinite(values)]
@@ -156,7 +170,7 @@ class ThermalPlot(TimePlot):
             line.setVisible(limit is not None)
             if limit is not None:
                 line.setValue(limit)
-                line.label.setFormat(f"{name} limit {limit:.1f} \u00b0C")
+                line.label.setFormat(f"{name} max {limit:.1f} \u00b0C")
         self._ceiling = max(mosfet_c or 60.0, heatsink_c or 0.0) + 10.0
 
     def show_data(self, x: np.ndarray, data: dict[str, np.ndarray]) -> None:
@@ -182,7 +196,7 @@ class ElectricalPlot(TimePlot):
         self._limit.setVisible(current_a is not None)
         if current_a is not None:
             self._limit.setValue(current_a)
-            self._limit.label.setFormat(f"Current limit {current_a:.1f} A")
+            self._limit.label.setFormat(f"Current max {current_a:.1f} A")
         self._ceiling = (current_a or 10.0) * 1.25
 
     def show_data(self, x: np.ndarray, data: dict[str, np.ndarray]) -> None:
@@ -255,17 +269,48 @@ class PowerPlot(TimePlot):
                 text.setPos(x[marked[index]], heights[index])
 
 
+class PerformancePlot(TimePlot):
+    """Thrust and efficiency of a performance sweep, over the PWM instead of the time."""
+
+    LEGEND = (("Thrust (g)", theme.SERIES_A), ("Efficiency (g/W)", theme.SERIES_B))
+
+    def __init__(self, interactive: bool = False) -> None:
+        super().__init__(right_axis=True, interactive=interactive)
+        self._thrust = self.add_curve(theme.SERIES_A)
+        self._efficiency = self.add_curve(theme.SERIES_B, right=True)
+
+    def show_steps(self, steps: Sequence[SweepStep], neutral_us: int) -> None:
+        """Steps without a reading are skipped. The curves stop at neutral, nothing was measured there."""
+        ordered = sorted((step for step in steps if np.isfinite(step.thrust_g)), key=lambda step: step.pwm_us)
+        split = sum(step.pwm_us < neutral_us for step in ordered)
+        x = np.insert(np.array([float(step.pwm_us) for step in ordered]), split, neutral_us)
+        thrust = np.insert(np.array([step.thrust_g for step in ordered], dtype=float), split, np.nan)
+        gain = np.insert(np.array([step.efficiency_g_per_w for step in ordered], dtype=float), split, np.nan)
+        for curve, values, color in ((self._thrust, thrust, theme.SERIES_A), (self._efficiency, gain, theme.SERIES_B)):
+            set_marked_curve(curve, x, values, color)
+        if ordered:
+            self.setXRange(float(x.min()), float(x.max()), padding=0.04)
+        self.set_left_range(*value_span(thrust, 0.0, 500.0, 60.0))
+        self.set_right_range(*value_span(gain, 0.0, 10.0, 1.0))
+
+
+def set_marked_curve(curve: pg.PlotDataItem, x: np.ndarray, values: np.ndarray, color: str) -> None:
+    """Curve with a dot at every value. Values that are NaN are left out."""
+    known = np.isfinite(values)
+    curve.setData(x, values, symbol="o" if known.any() else None, symbolSize=7, symbolBrush=color, symbolPen=None)
+
+
 def chart_card(title: str, plot: TimePlot) -> Card:
     """Card with title, legend and plot."""
-    card = Card(margin=14)
+    card = Card(margin=10)
     header = QHBoxLayout()
-    header.setSpacing(14)
+    header.setSpacing(12)
     header.addWidget(label(title, "cardTitle"))
     header.addStretch()
     for entry in plot.LEGEND:
         header.addWidget(legend_entry(*entry))
     card.legend_row = header
-    card.body.setSpacing(6)
+    card.body.setSpacing(4)
     card.body.addLayout(header)
     card.body.addWidget(plot, 1)
     return card
@@ -333,16 +378,16 @@ class LiveCharts(QWidget):
         self._third.addWidget(chart_card("Power and PWM", self._power))
         self._third.addWidget(chart_card("Thrust and PWM", self._thrust))
 
-        self._window = Segmented([text for _, text in self.WINDOWS])
+        self._window = Segmented([text for _, text in self.WINDOWS], compact=True)
         self._window.selected.connect(self._refresh)
         top = QHBoxLayout()
         top.addWidget(label("Live charts", "cardTitle"))
-        top.addWidget(label("Seconds before now", "muted"))
+        top.addWidget(label("Time axis: s before now", "muted"))
         top.addStretch()
         top.addWidget(self._window)
 
         grid = QGridLayout()
-        grid.setSpacing(12)
+        grid.setSpacing(8)
         grid.addWidget(chart_card("Thermal (\u00b0C)", self._thermal), 0, 0, 2, 1)
         grid.addWidget(chart_card("Electrical", self._electrical), 0, 1)
         grid.addWidget(self._third, 1, 1)
@@ -351,7 +396,7 @@ class LiveCharts(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(6)
         layout.addLayout(top)
         layout.addLayout(grid, 1)
         self.set_config(TestConfig())

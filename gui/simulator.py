@@ -11,6 +11,7 @@ import math
 import random
 import re
 import time
+from dataclasses import replace
 
 from protocol import (
     ACTIVE_STATES,
@@ -18,7 +19,11 @@ from protocol import (
     COMM_TIMEOUT_MS,
     INVALID_READING,
     MAX_LINE_LENGTH,
+    PROFILE_FIELDS,
     PROTOCOL_VERSION,
+    SWEEP_HOLD_MS,
+    SWEEP_PAUSE_MS,
+    SWEEP_STEP_US,
     VOLTAGE_RANGE_V,
     Profile,
     Stage,
@@ -29,18 +34,14 @@ from protocol import (
 
 # Conditions the operator can inject from the console drawer
 INJECTIONS = {
-    "": "No fault",
-    "battery_off": "Battery off",
+    "": "None",
+    "supply_off": "Buck output off",
     "mosfet_hot": "MOSFET overheating",
     "ntc_open": "MOSFET thermistor open",
     "overcurrent": "Overcurrent",
     "silent": "Link silent",
+    "load_cell_off": "Load cell unplugged",  # Only has an effect in HX711 mode
 }
-
-# Same as ENABLE_HX711_THRUST_SENSOR in firmware/include/TestBenchConfig.h
-LOAD_CELL_ENABLED = False
-if LOAD_CELL_ENABLED:
-    INJECTIONS["load_cell_off"] = "Load cell unplugged"
 
 TICK_MS = 20
 TELEMETRY_MS = 100
@@ -82,7 +83,6 @@ class ThrusterModel:
         self.mosfet_c = self.AMBIENT_C
         self.heatsink_c = self.AMBIENT_C
         self.thrust_g = 0.0
-        self._charge_used = 0.0
         self.injection = ""
 
     def step(self, pwm_us: int, dt_s: float) -> None:
@@ -96,8 +96,7 @@ class ThrusterModel:
         self.current_a = 0.12 + 11.4 * load**2.3 * (self.voltage_v / 12.0)
         if self.injection == "overcurrent":
             self.current_a += 18.0
-        self._charge_used += self.current_a * dt_s
-        self.voltage_v = 12.1 - 0.055 * self.current_a - 0.0011 * self._charge_used
+        self.voltage_v = 12.05 - 0.055 * self.current_a  # Resistance of the Buck output and the wiring
 
         heat_w = 0.055 * self.current_a**2 + 0.10 * self.current_a
         if self.injection == "mosfet_hot":
@@ -116,7 +115,8 @@ class ThrusterModel:
 class SimulatedFirmware:
     """Port of the firmware logic. Method names follow TestBenchApp, ProfileEngine and SafetyMonitor.
 
-    When the behavior of the firmware changes, change it here as well.
+    When the behavior of the firmware changes, change it here as well. The simulated bench has a load
+    cell exactly when HX711 is selected, so both thrust methods can be tried in mock mode.
     """
 
     def __init__(self, seed: int | None = None) -> None:
@@ -130,13 +130,16 @@ class SimulatedFirmware:
         """State after power-up or reset: default configuration, no faults, not tared."""
         self.now = 0
         self.cfg = TestConfig()
-        self.active_profile = Profile.B
-        self.state = SystemState.IDLE
+        self.active_profile = Profile.A
+        self.state = SystemState.DISARMED
         self.stage = Stage.NONE
         self.pwm = float(self.cfg.neutral_us)
         self.output_us = self.cfg.neutral_us
         self.manual_target = self.cfg.neutral_us
         self.arm_step = 0
+        self.sweep_offset = 0  # Distance of the current step from neutral, as in ProfileEngine
+        self.sweep_reversed = False
+        self.stage_changed = False
         self.stage_start = 0
         self.last_heartbeat = 0
         self.active_faults = 0
@@ -199,6 +202,8 @@ class SimulatedFirmware:
             "PING": self._on_ping,
             "STOP": self._on_stop,
             "RESET": self._on_reset,
+            "ARM": self._on_arm,
+            "DISARM": self._on_disarm,
             "EXIT": self._on_exit,
             "TARE": self._on_tare,
         }
@@ -208,7 +213,7 @@ class SimulatedFirmware:
             profile = _uint(args[0], 65535) if len(args) == 1 else None
             if profile is None:
                 self._send("ERR,START,INVALID_ARG")
-            elif profile not in (Profile.A, Profile.B):
+            elif profile > Profile.C:
                 self._send("ERR,START,INVALID_PROFILE")
             else:
                 self._on_start(Profile(profile))
@@ -220,6 +225,8 @@ class SimulatedFirmware:
                 self._on_manual(pulse)
         elif command == "CFG":
             self._on_cfg(args)
+        elif command == "SWEEP":
+            self._on_sweep(args)
         else:
             self._send("ERR,CMD,UNKNOWN")
 
@@ -245,13 +252,9 @@ class SimulatedFirmware:
         if mode > ThrustMode.DIGITAL_SCALE:
             self._send("ERR,CFG,INVALID_THRUST_MODE")
             return
-        cfg = TestConfig(*values, ThrustMode(mode), *extra)
-        in_order = (
-            cfg.min_us < cfg.neutral_us < cfg.max_us
-            and cfg.neutral_us < cfg.endurance_us <= cfg.max_us
-            and cfg.neutral_us <= cfg.recovery_us < cfg.max_us
-        )
-        if not in_order or cfg.ramp_us_per_s == 0:
+        sweep = {name: getattr(self.cfg, name) for name in PROFILE_FIELDS[Profile.C]}
+        cfg = replace(TestConfig(*values, ThrustMode(mode), *extra), **sweep)
+        if not cfg.min_us < cfg.neutral_us < cfg.max_us or cfg.ramp_us_per_s == 0:
             self._send("ERR,CFG,INVALID_RANGE")
             return
         if cfg.errors():
@@ -261,25 +264,86 @@ class SimulatedFirmware:
         if self.state in ACTIVE_STATES:
             self._send("ERR,CFG,BUSY")
             return
+        neutral_changed = cfg.neutral_us != self.cfg.neutral_us
         self.cfg = cfg
+        if neutral_changed and self.state is not SystemState.FAULT:
+            self._reset_to_disarmed()
         self._hold_neutral()
         self._send("ACK,CFG")
+
+    def _on_sweep(self, args: list[str]) -> None:
+        values = [_uint(arg, 65535) for arg in args[:5]]
+        if None in values:
+            self._send("ERR,SWEEP,INVALID_ARG")
+            return
+        if len(args) != 5:
+            self._send("ERR,SWEEP,INVALID_ARG_COUNT")
+            return
+        start, end, step, hold, reverse = values
+        if (
+            reverse > 1
+            or not SWEEP_STEP_US[0] <= step <= SWEEP_STEP_US[1]
+            or not SWEEP_HOLD_MS[0] <= hold <= SWEEP_HOLD_MS[1]
+        ):
+            self._send("ERR,SWEEP,OUT_OF_LIMITS")
+            return
+        self._on_heartbeat()
+        if self.state in ACTIVE_STATES:
+            self._send("ERR,SWEEP,BUSY")
+            return
+        self.cfg = replace(
+            self.cfg,
+            sweep_start_us=start,
+            sweep_end_us=end,
+            sweep_step_us=step,
+            sweep_hold_ms=hold,
+            sweep_reverse=bool(reverse),
+        )
+        self._send("ACK,SWEEP")
+
+    def _on_arm(self) -> None:
+        self._on_heartbeat()
+        if self.tare_pending:
+            self._send("ERR,ARM,BUSY")
+        elif self._passes_precheck("ARM"):
+            if self.state is not SystemState.DISARMED:
+                self._send("ERR,ARM,INVALID_STATE")
+                return
+            self.state = SystemState.ARMING
+            self.arm_step = 0
+            self.stage_start = self.now
+            self._hold_neutral()
+            self._send("ACK,ARM")
+
+    def _on_disarm(self) -> None:
+        self._on_heartbeat()
+        if self.state is not SystemState.FAULT:
+            self._reset_to_disarmed()
+        self._send("ACK,DISARM")
 
     def _on_start(self, profile: Profile) -> None:
         self._on_heartbeat()
         if self.tare_pending:
             self._send("ERR,START,BUSY")
         elif self._passes_precheck("START"):
+            if self.state is SystemState.DISARMED:
+                self._send("ERR,START,NOT_ARMED")
+                return
+            if self.cfg.profile_errors(profile):
+                self._send("ERR,START,INVALID_PROFILE_CFG")
+                return
             if self.state not in (SystemState.IDLE, SystemState.COMPLETED):
                 self._send("ERR,START,INVALID_STATE")
                 return
             self.active_profile = profile
-            self.state = SystemState.ARMING
-            self.stage = Stage.NONE
-            self.arm_step = 0
-            self.stage_start = self.now
+            self.state = SystemState.RUNNING
             self._hold_neutral()
             self._send("ACK,START")
+            self.sweep_offset = self.cfg.sweep_start_us - self.cfg.neutral_us
+            self.sweep_reversed = False
+            self.stage = Stage.SWEEP_RAMP if profile is Profile.C else Stage.RAMP_UP_1
+            self.stage_start = self.now
+            self.stage_changed = True  # Reported in the next control tick
 
     def _on_manual(self, pulse: int) -> None:
         self._on_heartbeat()
@@ -287,6 +351,8 @@ class SimulatedFirmware:
             self._send("ERR,MANUAL,FAULT_LATCHED")
         elif self.tare_pending or self.state in (SystemState.ARMING, SystemState.RUNNING):
             self._send("ERR,MANUAL,BUSY")
+        elif self.state is SystemState.DISARMED:
+            self._send("ERR,MANUAL,NOT_ARMED")
         elif not self.cfg.min_us <= pulse <= self.cfg.max_us:
             self._send("ERR,MANUAL,OUT_OF_RANGE")
         elif self.state is SystemState.MANUAL or self._passes_precheck("MANUAL"):
@@ -330,46 +396,44 @@ class SimulatedFirmware:
             self._send(f"EVT,FAULT,0x{self.latched_faults:04X}")
             return
         self.active_faults = self.latched_faults = self.last_fault_mask = 0
-        self.state = SystemState.IDLE
-        self.stage = Stage.NONE
-        self._hold_neutral()
+        self._reset_to_disarmed()
         self._send("ACK,RESET")
 
     # ---------------------------------------------------------------- Sensors and safety
     @property
     def _uses_load_cell(self) -> bool:
-        return LOAD_CELL_ENABLED and self.cfg.thrust_mode is ThrustMode.HX711
+        return self.cfg.thrust_mode is ThrustMode.HX711
 
     def _poll_sensors(self) -> None:
         """Model values with noise and the same smoothing as the firmware."""
         model = self.model
         model.step(self.output_us, TICK_MS / 1000)
-        battery_v = 0.0 if model.injection == "battery_off" else model.voltage_v
+        bus_v = 0.0 if model.injection == "supply_off" else model.voltage_v
         for key, value, alpha in (
-            ("v", battery_v + model.noise(0.02), 0.25),
+            ("v", bus_v + model.noise(0.02), 0.25),
             ("a", model.current_a + model.noise(0.06), 0.25),
             ("m", model.mosfet_c + model.noise(0.15), 0.2),
             ("h", model.heatsink_c + model.noise(0.12), 0.2),
         ):
             self.filtered[key] += alpha * (value - self.filtered[key])
 
-        if not LOAD_CELL_ENABLED:
+        if not self._uses_load_cell:
             self._finish_tare("ACK,TARE")
+            self.thrust = None
+            self.last_conversion = self.now
             return
         if model.injection == "load_cell_off":
             if self.now - self.last_conversion > HX711_TIMEOUT_MS:
                 self.thrust_status = "DISCONNECTED"
                 self.thrust = None
-                self._finish_tare("ERR,TARE,FAILED" if self._uses_load_cell else "ACK,TARE")
+                self._finish_tare("ERR,TARE,FAILED")
             return
         if self.now - self.last_conversion < HX711_PERIOD_MS:
-            if self.tare_pending and not self._uses_load_cell:
-                self._finish_tare("ACK,TARE")
             return
 
         self.last_conversion = self.now
         load_g = model.thrust_g + UNTARED_LOAD_G + model.noise(1.2)
-        if self.tare_pending and self._uses_load_cell:
+        if self.tare_pending:
             self.tare_samples.append(load_g)
             if len(self.tare_samples) < TARE_SAMPLES:
                 return
@@ -394,7 +458,8 @@ class SimulatedFirmware:
     def _evaluate_faults(self) -> int:
         """Fault bits as in namespace Fault, returns the latched ones."""
         faults = 0
-        if self.state in ACTIVE_STATES and self.now - self.last_heartbeat > COMM_TIMEOUT_MS:
+        armed_or_arming = self.state not in (SystemState.DISARMED, SystemState.FAULT)
+        if armed_or_arming and self.now - self.last_heartbeat > COMM_TIMEOUT_MS:
             faults |= 1 << 2
         if not self._voltage_ok:
             faults |= 1 << 6
@@ -413,7 +478,7 @@ class SimulatedFirmware:
         return self.latched_faults
 
     def _passes_precheck(self, command: str) -> bool:
-        """Sensor check before START and MANUAL."""
+        """Sensor check before ARM, START and MANUAL."""
         block = self.latched_faults
         if not self._voltage_ok:
             block |= 1 << 7
@@ -435,15 +500,27 @@ class SimulatedFirmware:
         self.pwm = float(self.cfg.neutral_us)
         self.output_us = self.cfg.neutral_us
 
+    def _reset_to_disarmed(self) -> None:
+        self.state = SystemState.DISARMED
+        self.stage = Stage.NONE
+        self.stage_changed = False
+        self._hold_neutral()
+
     def _enter_fault(self) -> None:
         self.state = SystemState.FAULT
         self.stage = Stage.NONE
         self._hold_neutral()
 
+    def _complete(self) -> None:
+        self.state = SystemState.COMPLETED
+        self.stage = Stage.NONE
+        self._hold_neutral()
+        self._send("EVT,COMPLETE,DONE")
+
     def _enter_stage(self, stage: Stage) -> None:
         self.stage = stage
         self.stage_start = self.now
-        self._send(f"EVT,STAGE,{int(stage)}")
+        self.stage_changed = True
 
     def _control_tick(self) -> None:
         faults = self._evaluate_faults()
@@ -459,6 +536,9 @@ class SimulatedFirmware:
             self._update_running()
         elif self.state is SystemState.MANUAL:
             self._ramp_toward(self.manual_target)
+        if self.stage_changed:
+            self.stage_changed = False
+            self._send(f"EVT,STAGE,{int(self.stage)}")
 
     def _update_arming(self) -> None:
         if self.now - self.stage_start < ARMING_STEPS_MS[self.arm_step]:
@@ -470,11 +550,13 @@ class SimulatedFirmware:
         elif self.arm_step == 2:
             self._hold_neutral()
         else:
-            self.state = SystemState.RUNNING
-            self._enter_stage(Stage.RAMP_UP_1)
+            self.state = SystemState.IDLE
 
     def _update_running(self) -> None:
         cfg = self.cfg
+        if self.active_profile is Profile.C:
+            self._update_sweep()
+            return
         if self.active_profile is Profile.A:
             if self.stage is Stage.HOLD_1:
                 done = self.now - self.stage_start >= cfg.endurance_ms
@@ -484,10 +566,7 @@ class SimulatedFirmware:
             if not done:
                 return
             if self.stage is Stage.RAMP_DOWN_1:
-                self.state = SystemState.COMPLETED
-                self.stage = Stage.NONE
-                self._hold_neutral()
-                self._send("EVT,COMPLETE,DONE")
+                self._complete()
             else:
                 self._enter_stage(Stage(self.stage + 1))
             return
@@ -510,12 +589,31 @@ class SimulatedFirmware:
         if not done:
             return
         if self.stage is Stage.RAMP_DOWN_2:
-            self.state = SystemState.COMPLETED
-            self.stage = Stage.NONE
-            self._hold_neutral()
-            self._send("EVT,COMPLETE,DONE")
+            self._complete()
         else:
             self._enter_stage(Stage(self.stage + 1))
+
+    def _update_sweep(self) -> None:
+        cfg = self.cfg
+        elapsed = self.now - self.stage_start
+        if self.stage is Stage.SWEEP_RAMP:
+            if not self._ramp_toward(cfg.neutral_us + (-self.sweep_offset if self.sweep_reversed else self.sweep_offset)):
+                return
+            if self.sweep_offset:
+                self._enter_stage(Stage.SWEEP_HOLD)
+            elif cfg.sweep_reverse and not self.sweep_reversed:
+                self._enter_stage(Stage.SWEEP_PAUSE)
+            else:
+                self._complete()
+        elif self.stage is Stage.SWEEP_HOLD and elapsed >= cfg.sweep_hold_ms:
+            self.sweep_offset += cfg.sweep_step_us
+            if self.sweep_offset > cfg.sweep_end_us - cfg.neutral_us:
+                self.sweep_offset = 0
+            self._enter_stage(Stage.SWEEP_RAMP)
+        elif self.stage is Stage.SWEEP_PAUSE and elapsed >= SWEEP_PAUSE_MS:
+            self.sweep_reversed = True
+            self.sweep_offset = cfg.sweep_start_us - cfg.neutral_us
+            self._enter_stage(Stage.SWEEP_RAMP)
 
     def _ramp_toward(self, target: int) -> bool:
         """One ramp step. True when the target is reached."""
