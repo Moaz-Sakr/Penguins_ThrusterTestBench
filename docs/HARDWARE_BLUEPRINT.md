@@ -21,7 +21,7 @@ Wiring reference for the Arduino Uno controller. All pins and values come from `
 Leave **D0/D1** free (USB serial). **D10** has no `analogWrite()`, because the Servo library uses Timer1.
 
 HX711: `ENABLE_HX711_THRUST_SENSOR = false`. Thrust is read on a digital scale and typed into the app. Leave D4 and D5 open.
-To use a load cell later: wire it, set the flag to `true`, calibrate `scaleFactor` with a known mass, flash, and choose `Load cell + HX711` in `Test Config`. All profiles, reports and exports work with both methods.
+To use a load cell later: wire it, set the flag to `true`, flash, choose `Load cell + HX711` in `Test Config`, `APPLY`, and press `Calibrate Load Cell`. All profiles, reports and exports work with both methods.
 
 **D3** (`INT1`) is free. It is the pin for an RPM sensor, which is not implemented yet.
 
@@ -68,7 +68,7 @@ SIGNAL PATH (thin wires)                           ARDUINO UNO
 ```
 
 - **48 V side:** it ends at the Buck input. Never connect it to the ESC, the divider or the Uno.
-- **Buck output:** set it to **12.0 V** with a multimeter before the ESC is connected. Some Buck converters pass their full input voltage when they fail. The firmware then stops the motor, but it cannot protect the ESC and the Uno. Prefer a converter with overvoltage protection.
+- **Buck output:** set it to **12.0 V** with a multimeter before the ESC is connected. Some Buck converters pass their full input voltage when they fail. The firmware does not detect a voltage that is too high and cannot protect the ESC and the Uno. Prefer a converter with overvoltage protection.
 
 - **Emergency cutoff:** a switch that breaks the ESC supply itself. The software E-STOP only sends neutral and does not replace it. Because VBUS is taken after the switch, opening it also latches `VOLTAGE_RANGE`, so the motor stays locked when power returns.
 - **Fuse:** not above the rating of the wiring and connectors. The ESC is rated 30 A continuous.
@@ -76,32 +76,28 @@ SIGNAL PATH (thin wires)                           ARDUINO UNO
 
 ## 3. Voltage Divider (A0)
 
-`Vbus = Vpin x (Rtop + Rbottom) / Rbottom`. The pin must never exceed the 5V pin of the Uno.
+`Vbus = Vpin x (Rtop + Rbottom) / Rbottom`. The absolute maximum of the pin is the 5V pin of the Uno plus 0.5 V.
 
 | Rtop (to VBUS) | Rbottom (to GND) | Highest reading | 12.0 V gives | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **15k** | **10k** | **12.5 V** | **4.80 V** | **Installed, the firmware expects this one** |
 | 30k (2 x 15k in series) | 10k | 20.0 V | 3.00 V | Alternative with more reserve |
 
-The firmware accepts **9.0 to 12.4 V**. Outside of it the motor stops, the bench is disarmed, and ARM is blocked.
+Below **9.0 V** the motor stops, the bench is disarmed, and ARM is blocked. There is **no upper limit**: our Buck gives 12.6 to 12.7 V without load, and this divider shows everything from 12.5 V on as 12.50 V.
 
-> **This divider has little reserve above 12 V. Measure two values before the first test:**
+> **This divider has no reserve above 12.5 V. Measure two values before the first test:**
 >
-> 1. **Buck output: 12.0 V.** Above 12.4 V ARM is blocked, and from 12.5 V on the reading does not rise any more. Both runs of 27 December 2026 show exactly 12.50 V without load, so the voltage was at or above that.
-> 2. **5V pin of the Uno: 4.84 V or more**, with USB connected. The reading rises when this voltage is lower: at 4.80 V a Buck output of 12.0 V already reads 12.5 V.
->
-> Enter the 5V pin in `ADC_VREF_VOLTS` for exact readings. Below 4.97 V also set `maxValidVolts` to 2.48 times this value, here and in `VOLTAGE_RANGE_V` of `gui/protocol.py`.
+> 1. **Buck output: 12.0 V, never above 13 V.** At 13 V the pin gets 5.2 V. Only the multimeter shows a voltage above 12.5 V. While the reading is at 12.50 V, the shown power and the voltage sag are lower than the real ones.
+> 2. **5V pin of the Uno**, with USB connected. Enter it in `ADC_VREF_VOLTS` for exact readings. The reading rises when this voltage is lower: at 4.80 V a Buck output of 12.0 V already reads 12.5 V.
 
-Do not widen the limits to get rid of the fault. The lower one stops the test when the power is cut, so the motor cannot start again by itself when it returns.
+Do not lower the 9.0 V limit to get rid of the fault. It stops the test when the power is cut, so the motor cannot start again by itself when it returns.
 
-**Changing to 30k / 10k**, if one of the two values cannot be reached:
+**Changing to 30k / 10k**, for exact readings above 12.5 V:
 
 1. Power off, add a second 15k in series between VBUS and the first one.
-2. In `VOLTAGE_DIVIDER` (`firmware/include/TestBenchConfig.h`) set `rTopOhms` to `30000.0f` and `maxValidVolts` to `13.0f`.
-3. In `gui/protocol.py` set `VOLTAGE_RANGE_V = (9.0, 13.0)` and `VOLTAGE_CEILING_V = 20.0`.
+2. In `VOLTAGE_DIVIDER` (`firmware/include/TestBenchConfig.h`) set `rTopOhms` to `30000.0f`.
+3. In `gui/protocol.py` set `VOLTAGE_CEILING_V = 20.0`.
 4. Flash the firmware, and rebuild the `.exe` if you use it.
-
-The build stops with an error if `maxValidVolts` is higher than the divider can measure.
 
 ## 4. Current Sensor ACS712-30A (A1)
 
@@ -163,12 +159,12 @@ Buck on, ESC and divider not connected:
 
 USB connected, Buck off:
 
-- [ ] Uno 5V pin at 4.84 V or more, and entered in `ADC_VREF_VOLTS`.
+- [ ] Uno 5V pin measured and entered in `ADC_VREF_VOLTS`.
 - [ ] A1 about 2.5 V. With thermistors: A2 and A3 about 2.5 V at 25 C.
 
 Buck on, everything connected:
 
-- [ ] A0 about 4.80 V at 12.0 V. `Bus voltage` in the app matches the multimeter.
+- [ ] A0 about 4.80 V at 12.0 V. `Bus voltage` in the app matches the multimeter (it shows at most 12.50 V).
 
 ## 8. Values to Confirm on This Bench
 

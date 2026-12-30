@@ -59,7 +59,7 @@ Repeat this after changing the ESC, its firmware, the wiring or the Uno. Do not 
 
 **Sensors**, on the `Live Dashboard`
 
-- [ ] `Bus voltage` matches a multimeter within 0.2 V and stays below 12.4 V.
+- [ ] `Bus voltage` matches a multimeter within 0.2 V. From 12.5 V on it stays at 12.50 V.
 - [ ] Press `TARE`. `Current` reads about 0 A.
 - [ ] Without thermistors (now): `MOSFET` and `Heatsink` show `No sensor`, and the app warns that there is no temperature shutdown.
 - [ ] With thermistors: both read room temperature, and each rises when you warm that sensor with a finger. Unplug one: red banner within a second. Plug it in again, press `RESET`: `DISARMED`.
@@ -109,7 +109,18 @@ Repeat this after changing the ESC, its firmware, the wiring or the Uno. Do not 
 7. **Record thrust in every hold.** When a hold or a step begins, the cursor jumps to the `Manual scale` input, and the line next to `START` asks for the reading. Choose `g` or `kgf`, type the value, press **Enter** before the hold ends. With a load cell this is automatic. A test without any reading is saved, but the app warns that it has no thrust and no g/W.
 8. **Review.** Press `Open run`. See section 4.
 
-**`START` or `RAMP TO TARGET` is disabled?** The line next to the button names the reason, the value and what to do, for example `BLOCKED: Bus voltage 12.60 V (max 12.4 V) — Lower Buck output, press RESET.` Further reasons follow in the second line.
+**`START` or `RAMP TO TARGET` is disabled?** The line next to the button names the reason, the value and what to do, for example `BLOCKED: Bus voltage 0.02 V (min 9.0 V) — Switch on Buck supply, press RESET.` Further reasons follow in the second line.
+
+### Calibrate the load cell
+
+Only with `Load cell + HX711`. Needed once per load cell, and again after changing its mounting. The bench must be `DISARMED`.
+
+1. `Test Config`: set `Thrust measurement` to `Load cell + HX711`, press `APPLY`, then `Calibrate Load Cell`.
+2. **Zero:** remove all weight, press `Tare / Zero`. Do not touch the load cell for 2.5 s.
+3. **Reference weight:** place a known weight, enter its mass in g, press `Calibrate & Save`. Choose one near the highest thrust you expect. Load the cell in the direction of forward thrust, so forward reads positive.
+4. **Verify:** the reading must match the weight, and return to about 0 g without it. A second, different weight is the better check.
+
+The scale factor is stored in the Uno and survives a power cut and a new upload. The zero point is not: press `TARE` after every connection. `Reset Default` deletes the calibration. In mock mode the switch `Weight placed` simulates the weight.
 
 ### Files
 
@@ -146,7 +157,7 @@ Change readings only in the app. It updates the CSV and the report together.
 | `Current` | 15.0 A | up to 30 A, both directions |
 | `Thrust measurement` | `Manual scale` | |
 
-The Buck output must stay within 9.0 to 12.4 V (15k / 10k divider).
+Below 9.0 V at the Buck output the motor stops. There is no upper limit, keep the Buck below 13 V (15k / 10k divider).
 
 ## 4. Results
 
@@ -220,7 +231,7 @@ After any fault the output goes to neutral and the bench is disarmed. Remove the
 | 3 | `0x0008` | `OVERTEMP_MOSFET` | MOSFET limit reached | Let it cool down, then find out why (section 5) |
 | 4 | `0x0010` | `OVERTEMP_HEATSINK` | Heatsink limit reached | Let it cool down, improve the cooling |
 | 5 | `0x0020` | `OVERCURRENT` | Current limit reached, in either direction | Check for a blocked propeller, lower `Maximum` |
-| 6 | `0x0040` | `VOLTAGE_RANGE` | Buck output outside 9.0 to 12.4 V | Power off, Buck overloaded or set too high. Compare `Bus voltage` with a multimeter, see [HARDWARE_BLUEPRINT.md](HARDWARE_BLUEPRINT.md), section 3 |
+| 6 | `0x0040` | `VOLTAGE_RANGE` | Buck output below 9.0 V | Power off or Buck overloaded. Compare `Bus voltage` with a multimeter, see [HARDWARE_BLUEPRINT.md](HARDWARE_BLUEPRINT.md), section 3 |
 | 7 | `0x0080` | `SENSOR_VOLTAGE` | No valid voltage at `ARM` or `START` | Comes together with `VOLTAGE_RANGE`, same solution |
 | 8 | `0x0100` | `SENSOR_CURRENT` | ACS712 output below 0.3 V or above 4.7 V | Check VCC, OUT and GND of the ACS712 |
 | 9 | `0x0200` | `SENSOR_MOSFET_NTC` | MOSFET thermistor open, shorted or not plausible | Check the cable to A2. Not installed: see below |
@@ -244,7 +255,7 @@ Every reason is listed next to the button, and faults are explained in the red b
 | `NO REPLY: no answer to PING` | Wrong port, or the firmware is not flashed |
 | `VERSION MISMATCH` | App and firmware have different versions. Flash the current firmware and use the current `.exe` |
 | Red `Bus voltage` banner after connecting | The Buck was off. Switch it on, press `RESET` |
-| `Bus voltage` stays at 12.50 V | The divider is at its highest reading. Set the Buck to 12.0 V and measure the 5V pin of the Uno, see [HARDWARE_BLUEPRINT.md](HARDWARE_BLUEPRINT.md), section 3 |
+| `Bus voltage` stays at 12.50 V | The divider is at its highest reading, the real voltage is the same or higher. This does not block a test. Check it with a multimeter, see [HARDWARE_BLUEPRINT.md](HARDWARE_BLUEPRINT.md), section 3 |
 | The motor does not turn although `ARMED` | The ESC missed the arming sequence, for example because its power came later. `DISARM`, then `ARM` with the power on |
 | `Export LUT` is disabled | Only for a completed Profile C with at least two thrust readings |
 | `RESET REFUSED` | The banner names the cause. Fix it first |

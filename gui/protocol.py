@@ -90,14 +90,15 @@ HEATSINK_MAX_C = 100.0
 CURRENT_MAX_A = 30.0
 DURATION_MAX_MS = 2**32 - 1
 SWEEP_STEP_US = (10, 500)
+REFERENCE_MAX_G = 50000.0  # Heaviest weight for the calibration of the load cell
 SWEEP_HOLD_MS = (2000, 60000)
 
 # Fixed in the firmware, not part of CFG
-# VOLTAGE_RANGE_V   = VOLTAGE_DIVIDER.minValidVolts, .maxValidVolts
+# VOLTAGE_MIN_V     = VOLTAGE_DIVIDER.minValidVolts
 # VOLTAGE_CEILING_V = ADC_VREF_VOLTS * (rTopOhms + rBottomOhms) / rBottomOhms
 # ARMING_STEPS_MS   = ESC.armStage1HoldMs, .armStage2HoldMs, .armSettleHoldMs
 # SWEEP_PAUSE_MS    = SWEEP_PAUSE_MS
-VOLTAGE_RANGE_V = (9.0, 12.4)
+VOLTAGE_MIN_V = 9.0  # There is no upper limit
 VOLTAGE_CEILING_V = 12.5  # The 15k / 10k divider cannot show more, the real voltage may be higher
 SWEEP_PAUSE_MS = 3000
 ARMING_STEPS_MS = (5000, 500, 1000)

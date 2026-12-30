@@ -22,10 +22,22 @@ from protocol import (
     THRUST_MODE_LABELS,
     Profile,
     TestConfig,
+    ThrustMode,
 )
+from views.calibration import CalibrationDialog
 from views.controls import ThrusterIdEdit
 from views.plots import TimePlot, legend_entry
-from views.widgets import Card, StatusPill, ToggleSwitch, button, clock, label, scrollable, set_available
+from views.widgets import (
+    Card,
+    ElidedLabel,
+    StatusPill,
+    ToggleSwitch,
+    button,
+    clock,
+    label,
+    scrollable,
+    set_available,
+)
 
 
 @dataclass(frozen=True)
@@ -261,8 +273,35 @@ class ConfigView(QWidget):
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         card.body.addLayout(grid)
+        card.body.addWidget(self._build_calibration_row())
         card.body.addStretch()
         return card
+
+    def _build_calibration_row(self) -> QWidget:
+        """Only visible while the load cell is selected as thrust measurement."""
+        self._calibrate = button("Calibrate Load Cell")
+        self._calibrate.clicked.connect(self._open_calibration)
+        self._calibrate_hint = ElidedLabel("muted")
+        self._calibration: CalibrationDialog | None = None
+        self._calibration_row = QWidget()
+        row = QHBoxLayout(self._calibration_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        row.addWidget(self._calibrate)
+        row.addWidget(self._calibrate_hint, 1)
+        return self._calibration_row
+
+    def _open_calibration(self) -> None:
+        self._calibration = CalibrationDialog(self._controller, self.window())
+        self._calibration.open()  # Blocks the main window: nothing can be armed meanwhile
+
+    def _refresh_calibration(self) -> None:
+        selected = self._thrust_mode.currentData() is ThrustMode.HX711
+        self._calibration_row.setVisible(selected)
+        blocker = self._controller.calibration_blocker() if selected else None
+        set_available(self._calibrate, blocker, "Zero, reference weight, check")
+        self._calibrate_hint.setText(str(blocker) if blocker else "Result is saved in controller EEPROM")
+        theme.restyle(self._calibrate_hint, tone="warn" if blocker else "")
 
     def _preview_card(self) -> Card:
         card = Card("Planned PWM", "")
@@ -370,6 +409,7 @@ class ConfigView(QWidget):
         self._command.setText(lines)  # Two lines even when empty, so the page does not jump
         self._revert.setEnabled(edited)
         set_available(self._apply, blocker, "Sends CFG and SWEEP to controller")
+        self._refresh_calibration()
 
     def _draw_preview(self, config: TestConfig) -> None:
         """The planned PWM of every profile whose settings are valid."""

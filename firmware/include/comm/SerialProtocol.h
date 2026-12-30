@@ -22,6 +22,9 @@ public:
     virtual void onManualPwm(uint16_t pulseUs) = 0;
     virtual void onExitManual() = 0;
     virtual void onTare() = 0;
+    virtual void onCalibrateZero() = 0;
+    virtual void onCalibrateWeight(float grams) = 0;
+    virtual void onResetCalibration() = 0;
     virtual void onStop() = 0;
     virtual void onReset() = 0;
 
@@ -109,6 +112,17 @@ public:
         stream_.println();
     }
 
+    // ACK with a number: raw counts, or a scale factor with four decimals
+    void sendAckValue(const __FlashStringHelper* cmd, int32_t value) {
+        beginAckValue(cmd);
+        stream_.println(value);
+    }
+
+    void sendAckValue(const __FlashStringHelper* cmd, float value) {
+        beginAckValue(cmd);
+        stream_.println(value, 4);
+    }
+
     void sendError(const __FlashStringHelper* cmd, const __FlashStringHelper* reason) {
         stream_.print(F("ERR,"));
         stream_.print(cmd);
@@ -139,6 +153,12 @@ public:
 
 private:
     static constexpr size_t RX_BUFFER_SIZE = 112;  // The longest CFG has 96 characters
+
+    void beginAckValue(const __FlashStringHelper* cmd) {
+        stream_.print(F("ACK,"));
+        stream_.print(cmd);
+        stream_.print(',');
+    }
 
     void printReading(const SensorReading& r, uint8_t decimals, bool showOutOfRange = false) {
         if (r.isValid() || (showOutOfRange && r.status == SensorStatus::OUT_OF_RANGE)) {
@@ -218,6 +238,17 @@ private:
             handler.onExitManual();
         } else if (strcmp(cmd, "TARE") == 0) {
             handler.onTare();
+        } else if (strcmp(cmd, "CAL_ZERO") == 0) {
+            handler.onCalibrateZero();
+        } else if (strcmp(cmd, "CAL_RESET") == 0) {
+            handler.onResetCalibration();
+        } else if (strcmp(cmd, "CAL_WEIGHT") == 0) {
+            float grams = 0.0f;
+            if (!parseFloat(nextField(args), grams) || args != nullptr) {
+                sendError(F("CAL_WEIGHT"), F("INVALID_ARG"));
+                return;
+            }
+            handler.onCalibrateWeight(grams);
         } else if (strcmp(cmd, "START") == 0) {
             uint16_t id = 0;
             if (!parseUint16(nextField(args), id) || args != nullptr) {

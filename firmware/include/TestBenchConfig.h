@@ -32,11 +32,11 @@ namespace Config {
 constexpr bool ENABLE_VOLTAGE_SENSOR      = true;   // Resistor divider on the 12 V output of the Buck converter
 constexpr bool ENABLE_CURRENT_SENSOR      = true;   // ACS712 module in the ESC supply line
 // The thermistors are not installed yet. Until both flags are true there is NO temperature shutdown.
-constexpr bool ENABLE_MOSFET_TEMP_SENSOR  = false;  // Thermistor on the ESC MOSFETs. Set true once it is wired to A2
-constexpr bool ENABLE_HEATSINK_TEMP_SENSOR = false; // Thermistor on the ESC heatsink. Set true once it is wired to A3
-constexpr bool ENABLE_HX711_THRUST_SENSOR = false;  // Load cell removed: thrust is read on a digital scale and typed in the PC app.
-                                                    // true brings it back, see "Load cell" in section 4
-constexpr bool ENABLE_HW_ESTOP_PIN        = false;  // Set true once the emergency switch is wired to HW_ESTOP_INPUT
+constexpr bool ENABLE_MOSFET_TEMP_SENSOR  = true;  // Thermistor on the ESC MOSFETs. Set true once it is wired to A2
+constexpr bool ENABLE_HEATSINK_TEMP_SENSOR = true; // Thermistor on the ESC heatsink. Set true once it is wired to A3
+constexpr bool ENABLE_HX711_THRUST_SENSOR = true;  // Load cell with HX711, see "Load cell" in section 4.
+                                                    // false: thrust is read on a digital scale and typed in the PC app
+constexpr bool ENABLE_HW_ESTOP_PIN        = true;  // Set true once the emergency switch is wired to HW_ESTOP_INPUT
 
 // ============================================================
 // 2. Pin Map (Arduino Uno)
@@ -68,6 +68,7 @@ namespace HardLimits {
     constexpr uint16_t MAX_SWEEP_STEP_US   = 500;     // Profile C: largest distance between two steps
     constexpr uint16_t MIN_SWEEP_HOLD_MS   = 2000;    // Profile C: shorter steps do not settle
     constexpr uint16_t MAX_SWEEP_HOLD_MS   = 60000;   // Profile C: longest time at one step
+    constexpr float    MAX_REFERENCE_G     = 50000.0f; // Heaviest weight for the calibration of the load cell
 }
 
 // ============================================================
@@ -93,24 +94,23 @@ struct VoltageDividerParams {
     float rBottomOhms;    // Resistor from the pin to GND
     float filterAlpha;    // Smoothing, see above
     float minValidVolts;  // Below: VOLTAGE_RANGE fault (power off, Buck overloaded, or wire broken)
-    float maxValidVolts;  // Above: VOLTAGE_RANGE fault (Buck set too high, or wiring error)
 };
 
 // 15k / 10k divides by 2.5, so the pin reaches its 5 V at 12.5 V. That is the highest voltage this
-// divider can show. Set the Buck to 12.0 V, and measure the 5V pin of the Uno: with less than
-// 4.84 V there, 12.0 V already reads above 12.4 V and ARM is blocked. If you enter less than
-// 4.97 in ADC_VREF_VOLTS, set maxValidVolts to 2.48 * ADC_VREF_VOLTS (the build stops otherwise).
+// divider can show: our Buck gives 12.6 to 12.7 V without load, which reads as 12.5 V.
 //
-// If ARM is blocked by VOLTAGE_RANGE, do not widen the limits. Compare the reading with a
-// multimeter, then correct the Buck voltage, or use 30k / 10k (20 V ceiling) as the divider.
+// There is no upper limit, a high voltage does not stop the motor. It could not be detected
+// reliably, because everything above 12.5 V looks the same here. Do not set the Buck above 13 V:
+// the pin gets 5.2 V then, and its absolute maximum is the 5V pin of the Uno plus 0.5 V. For exact
+// readings above 12.5 V use 30k / 10k (20 V ceiling) as the divider.
+//
 // minValidVolts must stay above 0: it is what stops the test when the power is cut.
 constexpr VoltageDividerParams VOLTAGE_DIVIDER = {
     Pins::VOLTAGE_ADC,  // pin
     15000.0f,           // rTopOhms: enter the measured value
     10000.0f,           // rBottomOhms: enter the measured value
     0.25f,              // filterAlpha
-    9.0f,               // minValidVolts [PC APP]
-    12.4f               // maxValidVolts [PC APP], just below the 12.5 V ceiling
+    9.0f                // minValidVolts [PC APP]
 };
 
 // ---------------- Current ----------------
@@ -179,24 +179,28 @@ constexpr NtcParams NTC_HEATSINK = {
     150.0f                   // maxValidTempC
 };
 
-// ---------------- Load cell (not installed) ----------------
-// Kept for later. To use it again:
-//   1. set ENABLE_HX711_THRUST_SENSOR = true and calibrate scaleFactor below
+// ---------------- Load cell ----------------
+// To use it:
+//   1. set ENABLE_HX711_THRUST_SENSOR = true and flash
 //   2. in the PC app choose "Load cell + HX711" as Thrust measurement (Test Config page)
+//   3. press Calibrate Load Cell there. The factor is saved in the EEPROM and then replaces
+//      scaleFactor and invertSign below, until "Reset Default" deletes it
 // Nothing else changes: all profiles, reports and exports work with both methods.
 struct Hx711Params {
     uint8_t doutPin;          // Data pin
     uint8_t sckPin;           // Clock pin
-    float scaleFactor;        // Raw counts per gram
-    bool invertSign;          // true flips the sign, if forward thrust reads negative
+    float scaleFactor;        // Raw counts per gram, only used without a saved calibration
+    bool invertSign;          // true flips the sign of scaleFactor, if forward thrust reads negative
+    uint16_t minCalibrationCounts;  // Smaller change by the reference weight: refused, no weight detected
     uint16_t readyTimeoutMs;  // No new value for this long: disconnected, SENSOR_THRUST fault
 };
 
 constexpr Hx711Params HX711_THRUST = {
     Pins::HX711_DOUT,  // doutPin
     Pins::HX711_SCK,   // sckPin
-    420.0f,            // scaleFactor: placeholder, calibrate with a known mass (e.g. 500 g)
+    420.0f,            // scaleFactor: placeholder, typical for a 5 kg cell
     false,             // invertSign
+    1000,              // minCalibrationCounts: about 2.4 g with a 5 kg cell, 10 g with a 20 kg cell
     500                // readyTimeoutMs
 };
 
@@ -304,11 +308,11 @@ static_assert(isProfileValid(TestProfileId::PROFILE_A_ENDURANCE, DEFAULT_TEST_CO
               "DEFAULT_TEST_CONFIG: a profile value is outside its range");
 static_assert(VOLTAGE_DIVIDER.filterAlpha > 0.0f && VOLTAGE_DIVIDER.filterAlpha <= 1.0f &&
               VOLTAGE_DIVIDER.minValidVolts > 0.0f &&
-              VOLTAGE_DIVIDER.minValidVolts < VOLTAGE_DIVIDER.maxValidVolts,
-              "VOLTAGE_DIVIDER: values swapped, or the minimum voltage is switched off");
-static_assert(VOLTAGE_DIVIDER.maxValidVolts <
+              VOLTAGE_DIVIDER.minValidVolts <
               ADC_VREF_VOLTS * (VOLTAGE_DIVIDER.rTopOhms + VOLTAGE_DIVIDER.rBottomOhms) / VOLTAGE_DIVIDER.rBottomOhms,
-              "VOLTAGE_DIVIDER: maxValidVolts is higher than this divider can measure");
+              "VOLTAGE_DIVIDER: the minimum voltage is switched off, or higher than this divider can measure");
+static_assert(HX711_THRUST.scaleFactor > 0.0f && HX711_THRUST.minCalibrationCounts > 0,
+              "HX711_THRUST: scaleFactor and minCalibrationCounts must be above 0, use invertSign for the direction");
 
 // Profile C with reverse steps: rest at neutral before the direction changes [PC APP]
 constexpr uint16_t SWEEP_PAUSE_MS = 3000;

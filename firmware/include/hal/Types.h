@@ -40,6 +40,15 @@ struct SensorReading {
     }
 };
 
+// How a calibration of the load cell ended
+enum class CalibrationResult : uint8_t {
+    OK = 0,
+    SENSOR_LOST,  // The load cell stopped answering
+    OVERLOAD,     // Reading at the end of the HX711 range: too much load, or a bridge wire is open
+    NO_LOAD,      // Hardly any difference to the zero point: no weight on the load cell
+    NOT_SAVED     // The EEPROM did not keep the value
+};
+
 enum class ThrustMode : uint8_t {
     NONE = 0,           // Thrust is not measured
     HX711 = 1,          // Load cell read by this firmware
@@ -93,7 +102,7 @@ namespace Fault {
     constexpr uint16_t OVERTEMP_MOSFET     = 1u << 3;   // maxMosfetTempC reached
     constexpr uint16_t OVERTEMP_HEATSINK   = 1u << 4;   // maxHeatsinkTempC reached
     constexpr uint16_t OVERCURRENT         = 1u << 5;   // maxCurrentA reached
-    constexpr uint16_t VOLTAGE_RANGE       = 1u << 6;   // Buck output outside its allowed range, or off
+    constexpr uint16_t VOLTAGE_RANGE       = 1u << 6;   // Buck output below its limit, or off
     constexpr uint16_t SENSOR_VOLTAGE      = 1u << 7;   // SENSOR_x: that sensor gives no usable reading
     constexpr uint16_t SENSOR_CURRENT      = 1u << 8;
     constexpr uint16_t SENSOR_MOSFET_NTC   = 1u << 9;

@@ -21,10 +21,11 @@ from protocol import (
     MAX_LINE_LENGTH,
     PROFILE_FIELDS,
     PROTOCOL_VERSION,
+    REFERENCE_MAX_G,
     SWEEP_HOLD_MS,
     SWEEP_PAUSE_MS,
     SWEEP_STEP_US,
-    VOLTAGE_RANGE_V,
+    VOLTAGE_MIN_V,
     Profile,
     Stage,
     SystemState,
@@ -48,6 +49,11 @@ TELEMETRY_MS = 100
 HX711_PERIOD_MS = 100
 HX711_TIMEOUT_MS = 500
 TARE_SAMPLES = 10
+CALIBRATION_SAMPLES = 25
+DEFAULT_COUNTS_PER_G = 420.0  # HX711_THRUST.scaleFactor
+CELL_COUNTS_PER_G = 431.5  # What the simulated load cell really has, so a calibration changes something
+MIN_CALIBRATION_COUNTS = 1000
+RAW_MAX = 0x7FFFFF
 ARM_ZERO_US = 544
 UNTARED_LOAD_G = 137.0  # Shown until the operator presses TARE
 
@@ -83,6 +89,7 @@ class ThrusterModel:
         self.mosfet_c = self.AMBIENT_C
         self.heatsink_c = self.AMBIENT_C
         self.thrust_g = 0.0
+        self.placed_g = 0.0  # Reference weight on the load cell, set by the calibration dialog
         self.injection = ""
 
     def step(self, pwm_us: int, dt_s: float) -> None:
@@ -119,7 +126,8 @@ class SimulatedFirmware:
     cell exactly when HX711 is selected, so both thrust methods can be tried in mock mode.
     """
 
-    def __init__(self, seed: int | None = None) -> None:
+    def __init__(self, seed: int | None = None, eeprom: dict[str, float] | None = None) -> None:
+        self._eeprom = {} if eeprom is None else eeprom  # Kept by the caller to survive a reconnect
         self._rng = random.Random(seed)
         self.model = ThrusterModel(self._rng)
         self._out: list[str] = []
@@ -145,9 +153,12 @@ class SimulatedFirmware:
         self.active_faults = 0
         self.latched_faults = 0
         self.last_fault_mask = 0
-        self.tare_pending = False
-        self.tare_samples: list[float] = []
-        self.offset_g = 0.0
+        self.sampling = ""  # TARE, CAL_ZERO or CAL_WEIGHT while its samples are collected
+        self.samples: list[int] = []
+        self.offset_raw = 0
+        self.counts_per_g = self._eeprom.get("scale_factor", DEFAULT_COUNTS_PER_G)
+        self.has_calibration_zero = False
+        self.reference_g = 0.0
         self.last_conversion = 0
         self.thrust: float | None = None
         self.thrust_status = "NOT_READY"
@@ -206,6 +217,8 @@ class SimulatedFirmware:
             "DISARM": self._on_disarm,
             "EXIT": self._on_exit,
             "TARE": self._on_tare,
+            "CAL_ZERO": self._on_calibrate_zero,
+            "CAL_RESET": self._on_reset_calibration,
         }
         if command in handlers:
             handlers[command]()
@@ -223,6 +236,12 @@ class SimulatedFirmware:
                 self._send("ERR,MANUAL,INVALID_ARG")
             else:
                 self._on_manual(pulse)
+        elif command == "CAL_WEIGHT":
+            grams = _float(args[0]) if len(args) == 1 else None
+            if grams is None:
+                self._send("ERR,CAL_WEIGHT,INVALID_ARG")
+            else:
+                self._on_calibrate_weight(grams)
         elif command == "CFG":
             self._on_cfg(args)
         elif command == "SWEEP":
@@ -303,7 +322,7 @@ class SimulatedFirmware:
 
     def _on_arm(self) -> None:
         self._on_heartbeat()
-        if self.tare_pending:
+        if self.sampling:
             self._send("ERR,ARM,BUSY")
         elif self._passes_precheck("ARM"):
             if self.state is not SystemState.DISARMED:
@@ -323,7 +342,7 @@ class SimulatedFirmware:
 
     def _on_start(self, profile: Profile) -> None:
         self._on_heartbeat()
-        if self.tare_pending:
+        if self.sampling:
             self._send("ERR,START,BUSY")
         elif self._passes_precheck("START"):
             if self.state is SystemState.DISARMED:
@@ -349,7 +368,7 @@ class SimulatedFirmware:
         self._on_heartbeat()
         if self.latched_faults:
             self._send("ERR,MANUAL,FAULT_LATCHED")
-        elif self.tare_pending or self.state in (SystemState.ARMING, SystemState.RUNNING):
+        elif self.sampling or self.state in (SystemState.ARMING, SystemState.RUNNING):
             self._send("ERR,MANUAL,BUSY")
         elif self.state is SystemState.DISARMED:
             self._send("ERR,MANUAL,NOT_ARMED")
@@ -374,13 +393,52 @@ class SimulatedFirmware:
 
     def _on_tare(self) -> None:
         self._on_heartbeat()
-        if self.state in ACTIVE_STATES or self.tare_pending:
+        if self.state in ACTIVE_STATES or self.sampling:
             self._send("ERR,TARE,BUSY")
-        elif self._uses_load_cell and self.thrust_status != "OK":
-            self._send("ERR,TARE,FAILED")
         else:
-            self.tare_pending = True
-            self.tare_samples = []
+            self._start_sampling("TARE")
+
+    def _start_sampling(self, command: str) -> None:
+        """The reply follows when the last sample has arrived."""
+        if self._uses_load_cell and self.thrust_status != "OK":
+            self._send(f"ERR,{command},FAILED")
+            return
+        self.sampling = command
+        self.samples = []
+
+    def _may_calibrate(self, command: str) -> bool:
+        self._on_heartbeat()
+        reason = ""
+        if self.state is not SystemState.DISARMED:
+            reason = "NOT_DISARMED"
+        elif self.sampling:
+            reason = "BUSY"
+        elif not self._uses_load_cell:
+            reason = "NOT_HX711_MODE"
+        if reason:
+            self._send(f"ERR,{command},{reason}")
+        return not reason
+
+    def _on_calibrate_zero(self) -> None:
+        if self._may_calibrate("CAL_ZERO"):
+            self._start_sampling("CAL_ZERO")
+
+    def _on_calibrate_weight(self, grams: float) -> None:
+        if not self._may_calibrate("CAL_WEIGHT"):
+            return
+        if not 0 < grams <= REFERENCE_MAX_G:
+            self._send("ERR,CAL_WEIGHT,INVALID_WEIGHT")
+        elif not self.has_calibration_zero:
+            self._send("ERR,CAL_WEIGHT,NO_ZERO")
+        else:
+            self.reference_g = grams
+            self._start_sampling("CAL_WEIGHT")
+
+    def _on_reset_calibration(self) -> None:
+        if self._may_calibrate("CAL_RESET"):
+            self._eeprom.pop("scale_factor", None)
+            self.counts_per_g = DEFAULT_COUNTS_PER_G
+            self._send(f"ACK,CAL_RESET,{self.counts_per_g:.4f}")
 
     def _on_stop(self) -> None:
         self.active_faults |= 1
@@ -418,7 +476,7 @@ class SimulatedFirmware:
             self.filtered[key] += alpha * (value - self.filtered[key])
 
         if not self._uses_load_cell:
-            self._finish_tare("ACK,TARE")
+            self._finish_sampling("ACK,TARE" if self.sampling == "TARE" else f"ERR,{self.sampling},FAILED")
             self.thrust = None
             self.last_conversion = self.now
             return
@@ -426,30 +484,48 @@ class SimulatedFirmware:
             if self.now - self.last_conversion > HX711_TIMEOUT_MS:
                 self.thrust_status = "DISCONNECTED"
                 self.thrust = None
-                self._finish_tare("ERR,TARE,FAILED")
+                self.has_calibration_zero = False
+                self._finish_sampling(f"ERR,{self.sampling},FAILED")
             return
         if self.now - self.last_conversion < HX711_PERIOD_MS:
             return
 
         self.last_conversion = self.now
-        load_g = model.thrust_g + UNTARED_LOAD_G + model.noise(1.2)
-        if self.tare_pending:
-            self.tare_samples.append(load_g)
-            if len(self.tare_samples) < TARE_SAMPLES:
+        load_g = model.thrust_g + model.placed_g + UNTARED_LOAD_G + model.noise(1.2)
+        raw = max(-RAW_MAX - 1, min(RAW_MAX, round(load_g * CELL_COUNTS_PER_G)))
+        if self.sampling:
+            self.samples.append(raw)
+            if len(self.samples) < (TARE_SAMPLES if self.sampling == "TARE" else CALIBRATION_SAMPLES):
                 return
-            self.offset_g = -sum(self.tare_samples) / TARE_SAMPLES
-            self._finish_tare("ACK,TARE")
-        self.thrust = load_g + self.offset_g
+            self._finish_sampling(self._evaluate_samples())
+        self.thrust = (raw - self.offset_raw) / self.counts_per_g
         self.thrust_status = "OK"
 
-    def _finish_tare(self, reply: str) -> None:
-        if self.tare_pending:
-            self.tare_pending = False
+    def _evaluate_samples(self) -> str:
+        """Takes the result of a tare or calibration and returns the reply."""
+        average = int(sum(self.samples) / len(self.samples))
+        if self.sampling != "TARE" and any(abs(raw) >= RAW_MAX for raw in self.samples):
+            return f"ERR,{self.sampling},OVERLOAD"
+        if self.sampling == "CAL_WEIGHT":
+            difference = average - self.offset_raw
+            if abs(difference) < MIN_CALIBRATION_COUNTS:
+                return "ERR,CAL_WEIGHT,NO_LOAD"
+            self.counts_per_g = self._eeprom["scale_factor"] = difference / self.reference_g
+            return f"ACK,CAL_WEIGHT,{self.counts_per_g:.4f}"
+        self.offset_raw = average
+        if self.sampling == "CAL_ZERO":
+            self.has_calibration_zero = True
+            return f"ACK,CAL_ZERO,{average}"
+        return "ACK,TARE"
+
+    def _finish_sampling(self, reply: str) -> None:
+        if self.sampling:
+            self.sampling = ""
             self._send(reply)
 
     @property
     def _voltage_ok(self) -> bool:
-        return VOLTAGE_RANGE_V[0] <= self.filtered["v"] <= VOLTAGE_RANGE_V[1]
+        return self.filtered["v"] >= VOLTAGE_MIN_V
 
     @property
     def _mosfet_ok(self) -> bool:
@@ -627,7 +703,7 @@ class SimulatedFirmware:
 
     # ---------------------------------------------------------------- Telemetry
     def _send_telemetry(self) -> None:
-        voltage = f"{max(0.0, self.filtered['v']):.2f}"  # Sent as measured, also outside the allowed range
+        voltage = f"{max(0.0, self.filtered['v']):.2f}"  # Sent as measured, also below the limit
         mosfet = f"{self.filtered['m']:.1f}" if self._mosfet_ok else f"{INVALID_READING:.1f}"
         thrust = f"{self.thrust:.1f}" if self.thrust is not None else f"{INVALID_READING:.1f}"
         self._send(
@@ -640,15 +716,19 @@ class SimulatedFirmware:
 class SimulatedPort:
     """The subset of serial.Serial that LinkWorker uses, running in real time."""
 
-    def __init__(self, timeout: float = 0.02) -> None:
+    def __init__(self, timeout: float = 0.02, eeprom: dict[str, float] | None = None) -> None:
         self._timeout = timeout
-        self._firmware = SimulatedFirmware()
+        self._firmware = SimulatedFirmware(eeprom=eeprom)
         self._received = bytearray()
         self._last = time.monotonic()
 
     def inject(self, name: str) -> None:
         """Selects one of the INJECTIONS, "" for none."""
         self._firmware.model.injection = name
+
+    def place_weight(self, grams: float) -> None:
+        """Puts a weight on the simulated load cell, 0 removes it."""
+        self._firmware.model.placed_g = grams
 
     @property
     def scale_g(self) -> float:

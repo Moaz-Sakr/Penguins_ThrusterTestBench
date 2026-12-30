@@ -39,7 +39,7 @@ public:
         }
 
         // A broken wire also reads 0 V, so it cannot be told apart from a supply that is off
-        if (filteredVolts_ < params_.minValidVolts || filteredVolts_ > params_.maxValidVolts) {
+        if (filteredVolts_ < params_.minValidVolts) {
             lastReading_ = {filteredVolts_, SensorStatus::OUT_OF_RANGE};
         } else {
             lastReading_ = SensorReading::ok(filteredVolts_);

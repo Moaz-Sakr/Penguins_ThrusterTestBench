@@ -26,8 +26,13 @@
 | **Manual PWM** | `MANUAL,<pulseUs>` | Needs an armed bench. Runs pre-test sensor checks when entered from `IDLE`/`COMPLETED`, then ramps to `pulseUs` at the configured ramp rate. A value outside `minUs..maxUs` is rejected, not clamped. |
 | **Exit Manual** | `EXIT` | Leaves `MANUAL`: ESC goes to the configured neutral at once, state returns to `IDLE` (still armed). |
 | **Tare Sensors** | `TARE` | Zeroes the current sensor and, in `HX711` mode, the load cell. Not while `ARMING`, `RUNNING` or `MANUAL`. Keep the load still: the reply comes when the tare ends, after about `1 s`. |
+| **Calibrate Zero** | `CAL_ZERO` | Step 1, nothing on the load cell. Averages 25 raw readings and uses them as 0 g. Returns `ACK,CAL_ZERO,<rawZero>` after about `2.5 s`. |
+| **Calibrate Weight** | `CAL_WEIGHT,<grams>` | Step 2, known weight on the load cell, above `0`, up to `50000`. Averages 25 raw readings, computes `(raw - rawZero) / grams` with its sign and saves it in the EEPROM. Returns `ACK,CAL_WEIGHT,<scaleFactor>` in counts/g after about `2.5 s`. A refused weight keeps the old factor. |
+| **Reset Calibration** | `CAL_RESET` | Deletes the saved factor and uses `scaleFactor` of `TestBenchConfig.h` again. Returns `ACK,CAL_RESET,<scaleFactor>`. |
 | **Emergency Stop** | `STOP` | Immediate software E-STOP: drives ESC to the configured neutral, latches `SW_ESTOP` and disarms. Send it as `\nSTOP\n`, so that a half-received line before it cannot hide it. |
 | **Reset Fault** | `RESET` | Clears latched faults and returns to `DISARMED` **only** if all safety conditions are currently healthy. |
+
+The three `CAL_` commands work only in `DISARMED` and in `HX711` mode. `ARM`, `START`, `MANUAL` and `TARE` answer `BUSY` until the reply is sent. The saved factor (EEPROM address 0, 7 bytes with magic number and checksum) survives a power cut and a new upload. The zero point is only kept in RAM: send `TARE` after every boot.
 
 ### Profiles
 
@@ -77,7 +82,7 @@ In `DISARMED` the Uno still outputs `neuUs`, so the ESC keeps its signal. It is 
 ```text
 TEL,<timestampMs>,<stateId>,<stageId>,<pwmUs>,<voltageV>,<currentA>,<mosfetTempC>,<heatsinkTempC>,<thrustG>,<faultMask>
 ```
-A reading that is disabled, disconnected or not plausible is sent as `-999.0`. `voltageV` is the exception: a voltage outside the allowed range is sent as measured, together with the `VOLTAGE_RANGE` bit. Both temperatures are `-999.0` while the thermistors are switched off in the firmware, which is the default. `thrustG` is always `-999.0` while the firmware is built with `ENABLE_HX711_THRUST_SENSOR = false`, which is the default. `faultMask` is decimal here.
+A reading that is disabled, disconnected or not plausible is sent as `-999.0`. `voltageV` is the exception: a voltage below the 9.0 V limit is sent as measured, together with the `VOLTAGE_RANGE` bit. Both temperatures are `-999.0` while the thermistors are switched off in the firmware, which is the default. `thrustG` is always `-999.0` while the firmware is built with `ENABLE_HX711_THRUST_SENSOR = false`, which is the default. `faultMask` is decimal here.
 
 | `stateId` | State | | `stageId` | Stage |
 | :--- | :--- | :--- | :--- | :--- |
@@ -101,7 +106,7 @@ ERR,<command>,<reason>
 
 | Reason | Sent for | Meaning |
 | :--- | :--- | :--- |
-| `INVALID_ARG` | `START`, `MANUAL`, `CFG`, `SWEEP` | A field is missing or is not a valid number. |
+| `INVALID_ARG` | `START`, `MANUAL`, `CFG`, `SWEEP`, `CAL_WEIGHT` | A field is missing or is not a valid number. |
 | `INVALID_ARG_COUNT` | `CFG`, `SWEEP` | Not exactly 14 fields, or 5 for `SWEEP`. |
 | `INVALID_PROFILE` | `START` | Unknown profile ID. |
 | `INVALID_THRUST_MODE` | `CFG` | Unknown thrust mode. |
@@ -112,10 +117,18 @@ ERR,<command>,<reason>
 | `INVALID_PROFILE_CFG` | `START` | A setting of this profile is outside its range (see CFG limits). |
 | `PRECHECK_FAILED` | `ARM`, `START`, `MANUAL` | A required sensor is not valid or a fault is latched. Followed by `EVT,FAULT` with the blocking bits. |
 | `FAULT_LATCHED` | `MANUAL` | Send `RESET` first. |
-| `BUSY` | `CFG`, `SWEEP`, `ARM`, `START`, `MANUAL`, `TARE` | Not possible in the current state, or a tare is in progress. |
+| `BUSY` | `CFG`, `SWEEP`, `ARM`, `START`, `MANUAL`, `TARE`, `CAL_*` | Not possible in the current state, or a tare or calibration is in progress. |
 | `INVALID_STATE` | `ARM`, `START` | `ARM` is only possible from `DISARMED`, `START` only from `IDLE` or `COMPLETED`. |
 | `NOT_IN_MANUAL` | `EXIT` | The state is not `MANUAL`. |
-| `FAILED` | `TARE` | A sensor is disconnected or not ready. |
+| `FAILED` | `TARE`, `CAL_ZERO`, `CAL_WEIGHT` | A sensor is disconnected or not ready. |
+| `NOT_DISARMED` | `CAL_*` | Send `DISARM`, or `RESET` after a fault. |
+| `NOT_HX711_MODE` | `CAL_*` | `thrustMode` of `CFG` is not `1`. |
+| `NO_LOAD_CELL` | `CAL_*` | The firmware is built with `ENABLE_HX711_THRUST_SENSOR = false`. |
+| `INVALID_WEIGHT` | `CAL_WEIGHT` | `0`, or above `50000` g. |
+| `NO_ZERO` | `CAL_WEIGHT` | Send `CAL_ZERO` first. It is lost at a restart and when the HX711 is unplugged. |
+| `NO_LOAD` | `CAL_WEIGHT` | Less than 1000 counts away from the zero point, no weight detected. |
+| `OVERLOAD` | `CAL_ZERO`, `CAL_WEIGHT` | A reading at the end of the 24-bit range: too much load, or an open bridge wire. |
+| `NOT_SAVED` | `CAL_WEIGHT` | The EEPROM did not keep the value. |
 | `ACTIVE_FAULT` | `RESET` | The cause is still present. Followed by `EVT,FAULT`. |
 | `LINE_TOO_LONG` | `RX` | Line dropped. |
 | `UNKNOWN` | `CMD` | Unknown command. |

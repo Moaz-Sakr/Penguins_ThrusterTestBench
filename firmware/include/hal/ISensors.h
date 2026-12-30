@@ -50,9 +50,20 @@ class IThrustSensor {
 public:
     virtual bool begin() = 0;
     virtual void update() = 0;
-    virtual bool tare() = 0;            // Starts a non-blocking tare; false if the sensor is not readable
-    virtual bool isTaring() const = 0;  // True until the tare started by tare() ends
     virtual SensorReading readGrams() const = 0;
+
+    // These three take several samples without blocking. They return false if the sensor is not
+    // readable, otherwise isSampling() is true until the last sample has arrived.
+    virtual bool tare() = 0;
+    virtual bool calibrateZero() = 0;               // Nothing on the load cell
+    virtual bool calibrateWeight(float grams) = 0;  // Known weight on it, computes and saves the scale factor
+    virtual bool isSampling() const = 0;
+
+    virtual CalibrationResult calibrationResult() const = 0;  // Of the last calibrateX(), once sampling is over
+    virtual bool hasCalibrationZero() const = 0;    // calibrateZero() was successful since boot
+    virtual int32_t zeroRaw() const = 0;            // Raw counts at 0 g
+    virtual float scaleFactor() const = 0;          // Raw counts per gram, negative if mounted the other way round
+    virtual void resetCalibration() = 0;            // Forgets the saved factor and uses TestBenchConfig.h again
 
 protected:
     ~IThrustSensor() = default;

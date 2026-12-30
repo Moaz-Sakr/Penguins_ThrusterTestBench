@@ -32,9 +32,16 @@ class NullThrustSensor final : public IThrustSensor {
 public:
     bool begin() override { return true; }
     void update() override {}
-    bool tare() override { return true; }
-    bool isTaring() const override { return false; }
     SensorReading readGrams() const override { return SensorReading::disabled(); }
+    bool tare() override { return true; }
+    bool calibrateZero() override { return false; }
+    bool calibrateWeight(float) override { return false; }
+    bool isSampling() const override { return false; }
+    CalibrationResult calibrationResult() const override { return CalibrationResult::SENSOR_LOST; }
+    bool hasCalibrationZero() const override { return false; }
+    int32_t zeroRaw() const override { return 0; }
+    float scaleFactor() const override { return 0.0f; }
+    void resetCalibration() override {}
 };
 
 } // namespace TestBench

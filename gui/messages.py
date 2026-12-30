@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from protocol import ARMING_TIME_S, COMM_TIMEOUT_MS, VOLTAGE_CEILING_V, VOLTAGE_RANGE_V, Fault, Telemetry, TestConfig
+from protocol import ARMING_TIME_S, COMM_TIMEOUT_MS, REFERENCE_MAX_G, VOLTAGE_MIN_V, Fault, Telemetry, TestConfig
 
 DASH = "\u2014"
 DEG = "\u00b0C"
@@ -45,6 +45,10 @@ ARMING = Blocker(f"ESC sequence, {ARMING_TIME_S:.1f} s", "Keep clear of propelle
 TEST_RUNNING = Blocker("test in progress", "Wait for end, or press E-STOP.", "RUNNING")
 MANUAL_ACTIVE = Blocker("motor under manual control", "Click EXIT on Manual Control.", "MANUAL")
 TARE_RUNNING = Blocker("sensor zeroing in progress", "Wait 1 s.", "TARE")
+CALIBRATION_RUNNING = Blocker("load cell calibration in progress", "Wait 3 s.", "CALIBRATION")
+BENCH_ARMED = Blocker("bench armed", "Click DISARM first.")
+MODE_NOT_APPLIED = Blocker("HX711 mode not applied", "Click APPLY.")
+NO_LOAD_CELL = Blocker("load cell disabled in firmware", "Set ENABLE_HX711_THRUST_SENSOR = true, flash firmware.")
 CONFIG_PENDING = Blocker("configuration not confirmed by controller", "Wait for ACK, or click APPLY in Test Config.")
 NOT_ARMED = Blocker("", "Click ARM to initialize ESC before starting.", "NOT ARMED")
 NO_THRUSTER_ID = Blocker("Thruster ID missing", "Enter Thruster ID.")
@@ -94,19 +98,11 @@ def fault_blocker(fault: Fault, sample: Telemetry | None, config: TestConfig) ->
 
 
 def _voltage_blocker(volts: float | None) -> Blocker:
-    low, high = VOLTAGE_RANGE_V
     if volts is None:
         return Blocker("Bus voltage reading invalid", "Check divider on A0, press RESET.")
-    if volts >= VOLTAGE_CEILING_V - 0.02:  # The divider cannot show more
-        return Blocker(
-            f"Bus voltage \u2265{VOLTAGE_CEILING_V:.1f} V (max {high:.1f} V)",
-            "Set Buck output to 12.0 V, check Uno 5V pin, press RESET.",
-        )
-    if volts > high:
-        return Blocker(f"Bus voltage {volts:.2f} V (max {high:.1f} V)", "Lower Buck output, press RESET.")
-    if volts < low:
-        return Blocker(f"Bus voltage {volts:.2f} V (min {low:.1f} V)", "Switch on Buck supply, press RESET.")
-    return Blocker(f"Bus voltage was outside {low:.1f}\u2013{high:.1f} V, now {volts:.2f} V", "Press RESET.")
+    if volts < VOLTAGE_MIN_V:
+        return Blocker(f"Bus voltage {volts:.2f} V (min {VOLTAGE_MIN_V:.1f} V)", "Switch on Buck supply, press RESET.")
+    return Blocker(f"Bus voltage was below {VOLTAGE_MIN_V:.1f} V, now {volts:.2f} V", "Press RESET.")
 
 
 _FAULT_TEXT = {
@@ -143,6 +139,15 @@ _ERROR_TEXT = {
     "INVALID_STATE": ("not possible in current state", "Check state in top bar."),
     "NOT_IN_MANUAL": ("manual mode not active", ""),
     "FAILED": ("sensor disconnected or not ready", "Check sensor wiring."),
+    "NOT_DISARMED": ("bench not disarmed", "Click DISARM, or RESET after a fault."),
+    "NOT_HX711_MODE": ("load cell mode not active", "Select Load cell + HX711, click APPLY."),
+    "NO_LOAD_CELL": ("load cell disabled in firmware", "Set ENABLE_HX711_THRUST_SENSOR = true, flash firmware."),
+    "NO_ZERO": ("zero point missing", "Do step 1 first."),
+    "NO_LOAD": ("no weight detected, reading unchanged", "Place reference weight, repeat."),
+    "OVERLOAD": ("load cell signal at end of range", "Reduce load, check bridge wiring."),
+    "INVALID_WEIGHT": (f"weight must be above 0, max {REFERENCE_MAX_G:.0f} g", "Correct the weight."),
+    "NOT_SAVED": ("EEPROM did not keep the value", "Repeat, replace Uno if it persists."),
+    "NO_CALIBRATION": ("firmware has no calibration commands", "Flash current firmware."),
     "LINE_TOO_LONG": ("line exceeds 111 characters", "Shorten command."),
     "UNKNOWN": ("unknown command", "Check command syntax."),
 }
@@ -159,6 +164,14 @@ TARE_DONE = message("TARE", "done")
 NOT_CONNECTED = str(OFFLINE)
 ESTOP_OFFLINE = message("E-STOP NOT SENT", "controller not connected", "Use physical power cutoff.")
 CONTROLLER_RESTARTED = message("CONTROLLER RESTARTED", "bench disarmed, tare lost", "Check supply and USB, then ARM again.")
+
+
+def scale_factor_saved(counts_per_g: float) -> str:
+    return message("CALIBRATION SAVED", f"{counts_per_g:.4f} counts/g in EEPROM")
+
+
+def scale_factor_reset(counts_per_g: float) -> str:
+    return message("CALIBRATION RESET", f"firmware default {counts_per_g:.4f} counts/g")
 
 
 def not_sent(command: str, blockers: list[Blocker]) -> str:

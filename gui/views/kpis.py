@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import QHBoxLayout, QWidget
 
 from controller import BenchController
-from protocol import VOLTAGE_RANGE_V, Telemetry, TestConfig, ThrustMode
+from protocol import VOLTAGE_CEILING_V, VOLTAGE_MIN_V, Telemetry, TestConfig, ThrustMode
 from views.scale import ScaleEntryCard
 from views.widgets import NO_VALUE, KpiCard, fixed, limit_tone
 
@@ -38,9 +38,10 @@ class KpiRow(QWidget):
         self._pwm.set_context(f"Neutral {config.neutral_us}")
 
         voltage = read("voltage_v")
-        outside = voltage is not None and not VOLTAGE_RANGE_V[0] <= voltage <= VOLTAGE_RANGE_V[1]
-        self._voltage.set_value(fixed(voltage, 2), "danger" if outside else "")
-        self._voltage.set_context("Range {:.1f}\u2013{:.1f} V".format(*VOLTAGE_RANGE_V))
+        too_low = voltage is not None and voltage < VOLTAGE_MIN_V
+        at_ceiling = voltage is not None and voltage >= VOLTAGE_CEILING_V - 0.02  # The real voltage may be higher
+        self._voltage.set_value(fixed(voltage, 2), "danger" if too_low else "")
+        self._voltage.set_context("Or higher, divider limit" if at_ceiling else f"Min {VOLTAGE_MIN_V:.1f} V")
 
         current = read("current_a")
         power = sample.power_w if sample else None

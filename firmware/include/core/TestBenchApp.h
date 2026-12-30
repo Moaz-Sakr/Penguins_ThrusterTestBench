@@ -39,7 +39,7 @@ public:
           lastControlMs_(0),
           lastTelemetryMs_(0),
           lastFaultMask_(Fault::NONE),
-          tarePending_(false) {}
+          sampling_(Sampling::NONE) {}
 
     // Called once from setup()
     void begin() {
@@ -121,7 +121,7 @@ public:
     // Runs the ESC arming sequence once. START and MANUAL are refused until it has finished.
     void onArm() override {
         safety_.feedHeartbeat(millis());
-        if (tarePending_) {
+        if (isSampling()) {
             proto_.sendError(F("ARM"), F("BUSY"));
             return;
         }
@@ -144,7 +144,7 @@ public:
 
     void onStartProfile(TestProfileId profile) override {
         safety_.feedHeartbeat(millis());
-        if (tarePending_) {
+        if (isSampling()) {
             proto_.sendError(F("START"), F("BUSY"));
             return;
         }
@@ -174,7 +174,7 @@ public:
             proto_.sendError(F("MANUAL"), F("FAULT_LATCHED"));
             return;
         }
-        if (tarePending_ || state == SystemState::ARMING || state == SystemState::RUNNING) {
+        if (isSampling() || state == SystemState::ARMING || state == SystemState::RUNNING) {
             proto_.sendError(F("MANUAL"), F("BUSY"));
             return;
         }
@@ -207,10 +207,10 @@ public:
     }
 
     // Zeroes the current sensor, and the load cell if it is used. The reply is sent by
-    // finishTare(): at once without a load cell, after about 1 s with one.
+    // finishSampling(): at once without a load cell, after about 1 s with one.
     void onTare() override {
         safety_.feedHeartbeat(millis());
-        if (engine_.isActivelyRunning() || tarePending_) {
+        if (engine_.isActivelyRunning() || isSampling()) {
             proto_.sendError(F("TARE"), F("BUSY"));
             return;
         }
@@ -218,7 +218,47 @@ public:
             proto_.sendError(F("TARE"), F("FAILED"));
             return;
         }
-        tarePending_ = true;
+        sampling_ = Sampling::TARE;
+    }
+
+    // Calibration of the load cell, only while disarmed. The reply comes from finishSampling() after
+    // about 2.5 s: the raw value at 0 g, then the new scale factor.
+    void onCalibrateZero() override {
+        if (!mayCalibrate(F("CAL_ZERO"))) {
+            return;
+        }
+        if (!thrust_.calibrateZero()) {
+            proto_.sendError(F("CAL_ZERO"), F("FAILED"));
+            return;
+        }
+        sampling_ = Sampling::CALIBRATION_ZERO;
+    }
+
+    void onCalibrateWeight(float grams) override {
+        if (!mayCalibrate(F("CAL_WEIGHT"))) {
+            return;
+        }
+        if (grams <= 0.0f || grams > Config::HardLimits::MAX_REFERENCE_G) {
+            proto_.sendError(F("CAL_WEIGHT"), F("INVALID_WEIGHT"));
+            return;
+        }
+        if (!thrust_.hasCalibrationZero()) {
+            proto_.sendError(F("CAL_WEIGHT"), F("NO_ZERO"));
+            return;
+        }
+        if (!thrust_.calibrateWeight(grams)) {
+            proto_.sendError(F("CAL_WEIGHT"), F("FAILED"));
+            return;
+        }
+        sampling_ = Sampling::CALIBRATION_WEIGHT;
+    }
+
+    void onResetCalibration() override {
+        if (!mayCalibrate(F("CAL_RESET"))) {
+            return;
+        }
+        thrust_.resetCalibration();
+        proto_.sendAckValue(F("CAL_RESET"), thrust_.scaleFactor());
     }
 
     // Always accepted, in every state
@@ -242,6 +282,9 @@ public:
     }
 
 private:
+    // Command that is waiting for the samples of the load cell. Its reply is still open.
+    enum class Sampling : uint8_t { NONE, TARE, CALIBRATION_ZERO, CALIBRATION_WEIGHT };
+
     // ---------------- Periodic tasks ----------------
     // Every SENSOR_POLL_MS
     void pollSensors() {
@@ -250,7 +293,7 @@ private:
         mosfetTemp_.update();
         heatsinkTemp_.update();
         thrust_.update();
-        finishTare();
+        finishSampling();
     }
 
     // Every CONTROL_TICK_MS. Safety comes first: the state machine only runs without a fault.
@@ -320,16 +363,55 @@ private:
         return false;
     }
 
-    // Sends the reply of a TARE command once the load cell is done
-    void finishTare() {
-        if (!tarePending_ || thrust_.isTaring()) {
+    // Rules for all three calibration commands. Sends the reason if one is broken.
+    bool mayCalibrate(const __FlashStringHelper* cmd) {
+        safety_.feedHeartbeat(millis());
+        const __FlashStringHelper* reason = nullptr;
+        if (engine_.state() != SystemState::DISARMED) {
+            reason = F("NOT_DISARMED");
+        } else if (isSampling()) {
+            reason = F("BUSY");
+        } else if (!usesLoadCell()) {
+            reason = F("NOT_HX711_MODE");
+        } else if (thrust_.readGrams().status == SensorStatus::DISABLED) {
+            reason = F("NO_LOAD_CELL");
+        }
+        if (reason != nullptr) {
+            proto_.sendError(cmd, reason);
+        }
+        return reason == nullptr;
+    }
+
+    // Sends the reply of TARE, CAL_ZERO or CAL_WEIGHT once the load cell is done
+    void finishSampling() {
+        if (!isSampling() || thrust_.isSampling()) {
             return;
         }
-        tarePending_ = false;
-        if (usesLoadCell() && thrust_.readGrams().status == SensorStatus::DISCONNECTED) {
-            proto_.sendError(F("TARE"), F("FAILED"));
-        } else {
-            proto_.sendAck(F("TARE"));
+        const Sampling finished = sampling_;
+        sampling_ = Sampling::NONE;
+        if (finished == Sampling::TARE) {
+            if (usesLoadCell() && thrust_.readGrams().status == SensorStatus::DISCONNECTED) {
+                proto_.sendError(F("TARE"), F("FAILED"));
+            } else {
+                proto_.sendAck(F("TARE"));
+            }
+            return;
+        }
+
+        const bool isZero = finished == Sampling::CALIBRATION_ZERO;
+        const __FlashStringHelper* cmd = isZero ? F("CAL_ZERO") : F("CAL_WEIGHT");
+        switch (thrust_.calibrationResult()) {
+            case CalibrationResult::OK:
+                if (isZero) {
+                    proto_.sendAckValue(cmd, thrust_.zeroRaw());
+                } else {
+                    proto_.sendAckValue(cmd, thrust_.scaleFactor());
+                }
+                break;
+            case CalibrationResult::SENSOR_LOST: proto_.sendError(cmd, F("FAILED")); break;
+            case CalibrationResult::OVERLOAD:    proto_.sendError(cmd, F("OVERLOAD")); break;
+            case CalibrationResult::NO_LOAD:     proto_.sendError(cmd, F("NO_LOAD")); break;
+            case CalibrationResult::NOT_SAVED:   proto_.sendError(cmd, F("NOT_SAVED")); break;
         }
     }
 
@@ -339,6 +421,7 @@ private:
         proto_.sendFaultEvent(faults);
     }
 
+    bool isSampling() const { return sampling_ != Sampling::NONE; }
     bool usesLoadCell() const { return cfg_.thrustMode == ThrustMode::HX711; }
 
     IVoltageSensor& voltage_;
@@ -357,7 +440,7 @@ private:
     uint32_t lastControlMs_;
     uint32_t lastTelemetryMs_;
     uint16_t lastFaultMask_;  // Faults the PC already knows about
-    bool tarePending_;        // TARE was accepted, its reply is still open
+    Sampling sampling_;
 };
 
 } // namespace TestBench

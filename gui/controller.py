@@ -37,6 +37,8 @@ from simulator import SimulatedPort
 
 REPLY_TIMEOUT_S = 1.5  # A command without a reply is reported after this time
 TARE_TIMEOUT_S = 3.0  # The load cell needs about 1 s
+CALIBRATION_TIMEOUT_S = 5.0  # 25 samples take 2.5 s
+CALIBRATION_COMMANDS = ("CAL_ZERO", "CAL_WEIGHT", "CAL_RESET")
 STALE_AFTER_S = 1.0  # Without telemetry for this long the readings count as outdated
 CONFIG_RETRY_S = 2.0  # Pause between attempts to send the configuration
 SHUTDOWN_WAIT_MS = 2000  # Longest wait for the worker thread when disconnecting
@@ -101,6 +103,7 @@ class BenchController(QObject):
     console_line = Signal(str, str)  # ">" sent or "<" received, text
     heartbeat_sent = Signal()
     scale_recorded = Signal(object)  # ScaleReading
+    calibration_result = Signal(str, bool, str)  # Command, accepted, text for the operator
     run_started = Signal(object)  # Path
     run_finished = Signal(object, str)  # Path, result
 
@@ -114,6 +117,8 @@ class BenchController(QObject):
         self.config = TestConfig()  # Last configuration the operator applied
         self.config_synced = False  # The controller acknowledged self.config
         self.tared = False  # Since the controller booted
+        self.zero_raw: int | None = None  # Calibration step 1 is done, raw counts at 0 g
+        self.scale_factor: float | None = None  # Counts per gram, known after a calibration or a reset of it
         self._thermal_warning_shown = False  # Once per connection
         self.load_cell_unused = False  # The firmware sends thrust, but another method is selected
         self.profile = Profile.A
@@ -125,6 +130,7 @@ class BenchController(QObject):
 
         self._worker: LinkWorker | None = None
         self._sim_port: SimulatedPort | None = None
+        self._sim_eeprom: dict[str, float] = {}  # Mock calibration, survives a reconnect like the real EEPROM
         self._port_name = ""
         self._pending: dict[str, float] = {}  # Command -> reply deadline
         self._pending_config: TestConfig | None = None
@@ -145,7 +151,7 @@ class BenchController(QObject):
 
     def connect_simulator(self) -> None:
         """Mock mode: the same path as a real port, with SimulatedPort in place of the hardware."""
-        self._sim_port = SimulatedPort()
+        self._sim_port = SimulatedPort(eeprom=self._sim_eeprom)
         self._open(lambda: self._sim_port, "simulator", simulated=True)
 
     def _open(self, open_port, name: str, simulated: bool) -> None:
@@ -198,6 +204,7 @@ class BenchController(QObject):
 
     def _forget_link(self, run_result: str, detail: str) -> None:
         """Back to the offline state. A run that is being logged ends here with run_result."""
+        self._abort_calibration()
         self._finish_run(run_result)
         self.telemetry = None
         self.telemetry_stale = False
@@ -206,6 +213,7 @@ class BenchController(QObject):
         self._thermal_warning_shown = False
         self.load_cell_unused = False
         self.tared = False
+        self.zero_raw = self.scale_factor = None
         self._idle_volts.clear()
         self._pending.clear()
         self._sim_port = None
@@ -314,6 +322,8 @@ class BenchController(QObject):
             return messages.MANUAL_ACTIVE
         if "TARE" in self._pending:
             return messages.TARE_RUNNING
+        if any(command in self._pending for command in CALIBRATION_COMMANDS):
+            return messages.CALIBRATION_RUNNING
         return None
 
     def fault_blockers(self, mask: int | None = None) -> list[Blocker]:
@@ -366,6 +376,18 @@ class BenchController(QObject):
 
     def config_blocker(self) -> Blocker | None:
         return self._idle_blocker()
+
+    def calibration_blocker(self) -> Blocker | None:
+        """The load cell can only be calibrated while the bench is disarmed and at rest."""
+        if blocker := self._idle_blocker():
+            return blocker
+        if faults := self.fault_blockers():
+            return faults[0]
+        if self.state is not SystemState.DISARMED:
+            return messages.BENCH_ARMED
+        if self.config.thrust_mode is not ThrustMode.HX711 or not self.config_synced:
+            return messages.MODE_NOT_APPLIED
+        return messages.NO_LOAD_CELL if self.load_cell_missing else None
 
     # ---------------------------------------------------------------- Commands
     def select_profile(self, profile: Profile) -> None:
@@ -421,6 +443,29 @@ class BenchController(QObject):
             self.notice.emit(Level.WARNING, messages.not_sent("TARE", [blocker]))
             return
         self._send("TARE", TARE_TIMEOUT_S)
+
+    def calibrate_zero(self) -> None:
+        """Step 1: averages the raw value of the empty load cell."""
+        self._send_calibration("CAL_ZERO")
+
+    def calibrate_weight(self, grams: float) -> None:
+        """Step 2: computes the scale factor from a known weight and saves it in the EEPROM."""
+        self._send_calibration("CAL_WEIGHT", f",{grams:.3f}")
+
+    def reset_calibration(self) -> None:
+        """Deletes the saved scale factor, the default of the firmware is used again."""
+        self._send_calibration("CAL_RESET")
+
+    def _send_calibration(self, command: str, argument: str = "") -> None:
+        if blocker := self.calibration_blocker():
+            self.calibration_result.emit(command, False, messages.not_sent(command, [blocker]))
+            return
+        self._send(command + argument, CALIBRATION_TIMEOUT_S)
+
+    def place_simulated_weight(self, grams: float) -> None:
+        """Mock mode only: puts a weight on the simulated load cell, 0 removes it."""
+        if self._sim_port is not None:
+            self._sim_port.place_weight(grams)
 
     def record_scale(self, grams: float) -> None:
         """Attaches a scale reading to the newest telemetry sample, and to the log during a run."""
@@ -484,7 +529,8 @@ class BenchController(QObject):
         elif command in ("CFG", "SWEEP"):
             self._pending_config = self.config.with_command(line)
         if line:
-            self._send(line, TARE_TIMEOUT_S if command == "TARE" else REPLY_TIMEOUT_S)
+            slow = {"TARE": TARE_TIMEOUT_S} | dict.fromkeys(CALIBRATION_COMMANDS, CALIBRATION_TIMEOUT_S)
+            self._send(line, slow.get(command, REPLY_TIMEOUT_S))
 
     def _send_config(self, config: TestConfig) -> None:
         """Sends CFG, then SWEEP. The configuration counts as applied after the reply to the second one."""
@@ -530,6 +576,8 @@ class BenchController(QObject):
         self.load_cell_unused = sample.thrust_g is not None and self.config.thrust_mode is not ThrustMode.HX711
         if self.load_cell_unused:
             sample = replace(sample, thrust_g=None)  # Must not mix with the readings of the scale
+        if sample.thrust_g is None:
+            self.zero_raw = None  # An unplugged load cell also loses its zero point in the controller
         self.telemetry = sample
         self._last_telemetry_at = time.monotonic()
         if sample.state in (SystemState.RUNNING, SystemState.MANUAL) or sample.fault_mask:
@@ -559,6 +607,7 @@ class BenchController(QObject):
             or was_stale
             or sample.state is not previous.state
             or sample.fault_mask != previous.fault_mask
+            or (sample.thrust_g is None) != (previous.thrust_g is None)
         ):
             self.changed.emit()
 
@@ -596,9 +645,41 @@ class BenchController(QObject):
             self.notice.emit(Level.INFO, messages.TARE_DONE)
         elif ack.command in ("RESET", "MANUAL"):
             self.block_cleared.emit()
+        elif ack.command in CALIBRATION_COMMANDS:
+            self._on_calibration_ack(ack)
         self.changed.emit()
 
+    def _on_calibration_ack(self, ack: Ack) -> None:
+        try:
+            value = float(ack.info)
+        except ValueError:
+            return  # Damaged line, the next reading in the dialog still tells the truth
+        if ack.command == "CAL_ZERO":
+            self.zero_raw = round(value)
+            text = messages.message("ZERO SET", f"{self.zero_raw} raw counts at 0 g")
+        else:
+            self.scale_factor = value
+            saved = ack.command == "CAL_WEIGHT"
+            text = messages.scale_factor_saved(value) if saved else messages.scale_factor_reset(value)
+        self.notice.emit(Level.INFO, text)
+        self.calibration_result.emit(ack.command, True, text)
+
+    def _abort_calibration(self) -> None:
+        """The link is gone or the controller restarted, no reply will come."""
+        for command in CALIBRATION_COMMANDS:
+            if self._pending.pop(command, None) is not None:
+                text = messages.message(f"{command} ABORTED", "connection lost or controller restarted", "Repeat from step 1.")
+                self.calibration_result.emit(command, False, text)
+
     def _on_error(self, error: Error) -> None:
+        waiting = next((command for command in CALIBRATION_COMMANDS if command in self._pending), "")
+        if waiting and error.command == "CMD":
+            error = Error(waiting, "NO_CALIBRATION")  # Firmware from before this feature
+        if error.command in CALIBRATION_COMMANDS:
+            self._pending.pop(error.command, None)
+            self.calibration_result.emit(error.command, False, messages.rejected(error.command, error.reason))
+            self.changed.emit()
+            return
         self._pending.pop(error.command, None)
         if error.command in ("CFG", "SWEEP"):
             self._pending_config = None
@@ -621,10 +702,12 @@ class BenchController(QObject):
     def _on_controller_boot(self) -> None:
         """The controller restarted behind our back: it lost the configuration and the tare."""
         was_running = self.logger.active
+        self._abort_calibration()
         self._finish_run("controller restarted")
         self.telemetry = None
         self.config_synced = False
         self.tared = False
+        self.zero_raw = self.scale_factor = None
         self._config_retry_at = 0.0
         self._pending.clear()
         self._idle_volts.clear()
@@ -685,6 +768,8 @@ class BenchController(QObject):
                 self._pending_config = None
                 self.config_synced = False  # Unknown what the controller uses now, so it is sent again
             self.notice.emit(Level.WARNING, messages.no_reply(command))
+            if command in CALIBRATION_COMMANDS:
+                self.calibration_result.emit(command, False, messages.no_reply(command))
             self.changed.emit()
 
         stale = now - self._last_telemetry_at > STALE_AFTER_S
